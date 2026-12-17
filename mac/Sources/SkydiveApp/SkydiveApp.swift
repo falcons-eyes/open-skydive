@@ -17,6 +17,10 @@
 // Screen watching (optional, needs Screen Recording): a 4 fps capture of the main display gives
 // observations their changed regions and lets the host wait until a page has settled.
 //
+// The floating bar (FloatingBar.swift, BarView.swift) shows the session as `AgentActivity` and is
+// where irreversible actions are confirmed (`ConfirmGate`). `HUDModel` owns it and drives it from
+// the live session's events; the developer window (`HUDView`) still shows the log.
+//
 // Launch arguments (for testing the bundled app with `open -a ... --args ...`):
 //   --task TEXT        run this task right away
 //   --voice-file PATH  transcribe this audio file and run it as the task
@@ -41,6 +45,24 @@ final class HUDModel: ObservableObject {
     @Published var status = ""
     @Published var screenWatching = false
 
+    // Floating bar
+    /// What the bar shows. Every change re-places the bar and (re)arms the fade back to idle.
+    @Published var activity = AgentActivity() {
+        didSet { if activity != oldValue { activityChanged() } }
+    }
+    /// Microphone level while listening, 0…1, smoothed.
+    @Published var level: Float = 0
+    /// The bar's expanded panel (step list and text field) is open.
+    @Published var expanded = false {
+        didSet { if expanded != oldValue { updateBar() } }
+    }
+    /// The user hid the bar. ⌥Space and a confirm request show it again.
+    @Published var barHidden = false {
+        didSet { if barHidden != oldValue { updateBar() } }
+    }
+    /// Text in the expanded bar's field.
+    @Published var typed = ""
+
     var acting: Bool { liveState == "acting" }
 
     private var bridge: AgentBridge?
@@ -54,7 +76,20 @@ final class HUDModel: ObservableObject {
     private let agentCursor = AgentCursor()
     private var watcher: ScreenWatcher?
     private var inputMonitor: InputMonitor?
-    private let confirmDialog = ConfirmDialog()
+    private var bar: FloatingBarController?
+    /// Holds the agent's confirm handler until the user answers in the bar or the prompt is withdrawn.
+    private let gate = ConfirmGate()
+    /// The id of the confirm request the pump just reported, for its handler (which gets no id).
+    private let confirmIds = PendingConfirmId()
+    /// The pending fade from done / paused / error back to idle.
+    private var expiry: Task<Void, Never>?
+    private var expiryPhase: BarPhase = .idle
+    private var expiryLine = ""
+    /// The target app's focused window (global Quartz coordinates), read off the main actor.
+    private var targetWindowFrame: CGRect?
+    private var targetFrameRequest = 0
+    /// The agent settings the running agent was started with (`LocalSettings.agentFingerprint`).
+    private var agentFingerprint: String?
     /// Speech end of the current command, for the "end of speech -> first action" measurement.
     private var runSpeechEnd: Date?
     private var firstActionSeen = true
@@ -63,7 +98,9 @@ final class HUDModel: ObservableObject {
     private let voice = VoiceInput()
     private var voiceReady = false
     /// The app the user was working in before the HUD came to the front; tasks act on it.
-    private var targetApp: NSRunningApplication?
+    private var targetApp: NSRunningApplication? {
+        didSet { if targetApp != oldValue { refreshTargetScreen() } }
+    }
     private var speechEnd: Date?
     private var quitWhenDone = false
     private static let logURL = FileManager.default.homeDirectoryForCurrentUser
@@ -140,9 +177,16 @@ final class HUDModel: ObservableObject {
     // MARK: Startup
 
     func onLaunch() {
+        guard bar == nil else { return }
         append("open-skydive \(Bundle.main.bundleIdentifier ?? "(no bundle)") — live mode")
+        let bar = FloatingBarController(rootView: BarRoot(model: self))
+        bar.onLostKey = { [weak self] in self?.barLostKey() }
+        self.bar = bar
+        refreshTargetScreen()
+        updateBar()
         refreshStatus(promptAX: true)
         append(status)
+        if !AXDesktop.isTrusted() { activity.fail(Self.accessibilityMissing, fix: .accessibility) }
         startInputMonitor()
         desktop.onPointer = { [weak self] event in
             Task { @MainActor in self?.agentCursor.show(event) }
@@ -187,6 +231,7 @@ final class HUDModel: ObservableObject {
             append("screen watching on (\(w.fps) fps, changed regions + settle)")
         } else if probe {
             append("Screen Recording is not allowed yet (\(w.error ?? "capture failed")): System Settings > Privacy & Security > Screen Recording, enable Open Skydive, then press this button again")
+            activity.fail("화면 기록 권한이 필요해요", fix: .screenRecording)
         } else {
             append("screen watching failed: \(w.error ?? "unknown error")")
         }
@@ -213,6 +258,9 @@ final class HUDModel: ObservableObject {
         // The session's state is updated by the pump the moment the core reports it; the
         // published `liveState` follows a main-queue hop later.
         guard let live, live.state == "acting", !live.userHasControl else { return }
+        // The session withdraws its own pending confirm; the gate is closed too in case its
+        // prompt opened after that.
+        defer { gate.withdraw() }
         do {
             try live.userActivity(kind)
             append("user took over (\(kind)) — pausing the agent")
@@ -235,33 +283,53 @@ final class HUDModel: ObservableObject {
         }
     }
 
+    /// ⌥Space, the mic button, or a click on the idle / listening bar. Shows the bar if hidden.
     func toggleListening() {
         if listening { voice.stop(); return }
+        barHidden = false
         Task {
-            guard await ensureVoice() else { return }
+            guard await ensureVoice() else {
+                activity.fail("마이크나 음성 인식을 쓸 수 없어요")
+                return
+            }
             heard = ""
             partialSent = false
             do {
                 try voice.listen(onPartial: { text in
                     Task { @MainActor in self.heardPartial(text) }
+                }, onLevel: { @Sendable value in
+                    // The audio render thread: hop to main before touching the model.
+                    Task { @MainActor in self.levelHeard(value) }
                 }, onFinal: { result in
                     Task { @MainActor in self.voiceFinished(result) }
                 })
                 listening = true
+                level = 0
+                activity.startListening()
                 NSSound(named: "Tink")?.play()
                 append(acting ? "listening (a new command re-plans the current one)..." : "listening...")
             } catch {
                 append("voice: \(error)")
+                activity.fail("마이크나 음성 인식을 쓸 수 없어요")
             }
         }
+    }
+
+    /// Smoothed, so the orb breathes instead of flickering with every buffer.
+    private func levelHeard(_ value: Float) {
+        guard listening else { return }
+        level = level * 0.6 + min(max(value, 0), 1) * 0.4
     }
 
     /// First words of an utterance: let the core start observing and prefilling now.
     private func heardPartial(_ text: String) {
         heard = text
+        activity.heard(text)
         guard !partialSent else { return }
         partialSent = true
-        guard let live = prepareLive() else { return }
+        // Not reported on the bar: it still shows the transcript, and the final utterance
+        // reports the same failure.
+        guard let live = prepareLive(reportToBar: false) else { return }
         do {
             try live.say(text, final: false)
             append("speech started: warm-up sent")
@@ -272,6 +340,8 @@ final class HUDModel: ObservableObject {
 
     private func voiceFinished(_ result: Result<String, Error>) {
         listening = false
+        level = 0
+        activity.stopListening()
         switch result {
         case .failure(let e):
             append("voice: \(e)")
@@ -334,42 +404,58 @@ final class HUDModel: ObservableObject {
             app.activate()
             append("target app: \(app.localizedName ?? "?")")
         }
+        refreshTargetScreen()
 
         runSpeechEnd = speechEnd
         speechEnd = nil
         firstActionSeen = false
         append("say: \(text)")
+        activity.commandSent(text, at: Date())
+        // A new final utterance withdraws any prompt still open (the session withdraws its own
+        // pending confirm in `say`; this also closes a prompt that opened after that).
+        defer { gate.withdraw() }
         do {
             try live.say(text, final: true)
             task = ""
         } catch {
             append("utterance failed: \(error)")
+            activity.fail("명령을 보내지 못했어요")
             dropAgent()
         }
     }
 
+    private static let accessibilityMissing = "손쉬운 사용 권한이 필요해요"
+
     /// Checks permissions and the tunnel, then returns the live session, starting the agent if
-    /// it is not running. Nil (with the reason logged) if something is missing.
-    private func prepareLive() -> LiveSession? {
+    /// it is not running. Nil (with the reason logged, and shown on the bar if `reportToBar`) if
+    /// something is missing.
+    private func prepareLive(reportToBar: Bool = true) -> LiveSession? {
         if let live, let bridge, bridge.isRunning, live.isRunning { return live }
+        func fail(_ message: String, fix: FixLink? = nil) -> LiveSession? {
+            if reportToBar { activity.fail(message, fix: fix) }
+            return nil
+        }
         guard AXDesktop.isTrusted(prompt: true) else {
             append(AXDesktop.permissionHelp)
-            return nil
+            return fail(Self.accessibilityMissing, fix: .accessibility)
         }
         guard let agent = AgentLocator.find() else {
             append(AgentLocator.runningInAppBundle ? "skydive-agent is missing from the app bundle: rebuild with scripts/build-app.sh" : "skydive-agent not found: set SKYDIVE_AGENT_PATH or build core/")
-            return nil
+            return fail("에이전트를 찾을 수 없어요")
         }
         let tunnel = LLMTunnel.ensure(environment: Self.appEnvironment)
         append(tunnel.message)
         refreshStatus()
-        guard tunnel.ok else { return nil }
-        return startAgent(agent)
+        guard tunnel.ok else { return fail("LLM 터널을 열지 못했어요") }
+        guard let live = startAgent(agent) else { return fail("에이전트를 시작하지 못했어요") }
+        return live
     }
 
     /// The long-lived agent + live session. Keeping it alive is what gives the core its timeline.
     private func startAgent(_ agent: URL) -> LiveSession? {
         dropAgent()
+        // What "새 대화" compares against to decide whether the agent must restart.
+        agentFingerprint = LocalSettings.agentFingerprint(environment: Self.appEnvironment)
         var config = LLMConfig.resolve(environment: Self.appEnvironment)
         // Crops of changed regions only reach the model when screenshots are on.
         if UserDefaults.standard.bool(forKey: "SendScreenshot") { config.sendScreenshot = true }
@@ -377,13 +463,31 @@ final class HUDModel: ObservableObject {
         let bridge = AgentBridge(executableURL: agent,
                                  environment: config.childEnvironment(),
                                  onStderr: { [weak self] in self?.post("agent| \($0)") })
-        let dialog = confirmDialog
-        let confirm: LiveSession.ConfirmHandler = { action, reason in
-            // Withdrawn before the alert came up: do not show it at all.
-            await MainActor.run { Task.isCancelled ? false : dialog.ask(action: action, reason: reason) }
+        let gate = self.gate
+        let desktop = self.desktop
+        let confirmIds = self.confirmIds
+        let confirm: LiveSession.ConfirmHandler = { [weak self] action, reason in
+            // The pump reports the request, with its id, right before it calls this handler.
+            guard let id = confirmIds.take() else { return false }
+            // Off the main actor: reading a label is an AX call into the target app.
+            let labels = Self.labels(for: action, desktop: desktop)
+            let model = self
+            // The session cancels this task when it withdraws the request; the gate ignores task
+            // cancellation, so close the prompt here, including when it was withdrawn before it opened.
+            let approved = await withTaskCancellationHandler {
+                await gate.ask(id: id) {
+                    if Task.isCancelled { gate.withdraw(); return }
+                    Task { @MainActor in
+                        model?.confirmOpened(id: id, action: action, reason: reason, labels: labels)
+                    }
+                }
+            } onCancel: {
+                gate.withdraw()
+            }
+            await MainActor.run { model?.confirmResolved(id: id) }
+            return approved
         }
         let live = LiveSession(transport: bridge, desktop: desktop, confirm: confirm) { [weak self] ev in
-            if case .confirmWithdrawn = ev { dialog.withdraw() }
             self?.handle(ev, keySource: keySource)
         }
         do {
@@ -399,8 +503,33 @@ final class HUDModel: ObservableObject {
         return live
     }
 
+    /// Element labels an event or confirm request needs (the click target's), keyed by id. Reads
+    /// the target app over AX, so it runs off the main actor: a hung app must not stall the bar.
+    nonisolated private static func labels(for action: Action, desktop: AXDesktop) -> [String: String] {
+        guard case .click(let target) = action.kind, let label = desktop.label(forId: target) else { return [:] }
+        return [target: label]
+    }
+
+    nonisolated private static func labels(for ev: LiveEvent, desktop: AXDesktop) -> [String: String] {
+        guard case .actionExecuted(_, _, let action, _, _, _) = ev else { return [:] }
+        return labels(for: action, desktop: desktop)
+    }
+
     /// Renders live-session events. Called on the session's pump task, so it hops to main.
     nonisolated private func handle(_ ev: LiveEvent, keySource: String) {
+        switch ev {
+        case .confirmRequested(let id, _, _):
+            // Synchronously before the session calls the confirm handler, which takes it.
+            confirmIds.set(id)
+        case .confirmWithdrawn, .agentExited:
+            gate.withdraw()
+        default:
+            break
+        }
+        let labels = Self.labels(for: ev, desktop: desktop)
+        let at = Date()
+        Task { @MainActor in self.activity.apply(ev, at: at, label: { labels[$0] }) }
+
         switch ev {
         case .state(let s):
             Task { @MainActor in
@@ -456,6 +585,7 @@ final class HUDModel: ObservableObject {
     /// Forgets the agent without waiting (used when it died or before replacing it).
     private func dropAgent() {
         live?.stop()
+        gate.withdraw()
         bridge?.terminate()
         bridge = nil
         live = nil
@@ -465,6 +595,7 @@ final class HUDModel: ObservableObject {
     /// Clean shutdown, e.g. on app quit.
     func shutdownAgent() {
         live?.stop()
+        gate.withdraw()
         bridge?.shutdown(timeout: 1)
         bridge = nil
         live = nil
@@ -472,16 +603,28 @@ final class HUDModel: ObservableObject {
         watcher?.stop()
     }
 
-    /// Makes the core forget the timeline; the next command starts fresh.
+    /// Makes the core forget the timeline; the next command starts fresh. If the agent settings
+    /// changed since the agent started, the agent is dropped instead, so the next command starts
+    /// a new one with the new settings.
     func newConversation() {
         guard !acting else { return }
+        gate.withdraw()
+        var restarted = false
         if let live, let bridge, bridge.isRunning {
-            do { try live.reset() } catch { append("reset failed: \(error)"); return }
+            if LocalSettings.agentFingerprint(environment: Self.appEnvironment) != agentFingerprint {
+                dropAgent()
+                restarted = true
+            } else {
+                do { try live.reset() } catch { append("reset failed: \(error)"); return }
+            }
         }
         log.removeAll()
         heard = ""
         task = ""
+        typed = ""
+        activity = AgentActivity()
         append("— new conversation —")
+        if restarted { append("settings changed: the next command starts a new agent") }
     }
 
     private func finishIfAsked() {
@@ -492,6 +635,7 @@ final class HUDModel: ObservableObject {
     /// Stop = pause the agent (`user_activity` "stop"). The agent and its context stay alive, so
     /// the next command can refer to what happened before.
     func stop() {
+        defer { gate.withdraw() }
         guard let live else { return }
         do {
             try live.userActivity("stop")
@@ -501,46 +645,177 @@ final class HUDModel: ObservableObject {
             dropAgent()
         }
     }
-}
 
-// MARK: - Confirm dialog
+    // MARK: Floating bar
 
-/// The "Allow irreversible action?" alert, which the live session can withdraw while it is open
-/// (the user took over, re-planned, or the core stopped acting): an answer given after that
-/// must not be possible, so the dialog is closed instead of left to be clicked.
-final class ConfirmDialog: @unchecked Sendable {
-    private let lock = NSLock()
-    private var window: NSWindow?
-
-    @MainActor
-    func ask(action: Action, reason: String) -> Bool {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Allow irreversible action?"
-        alert.informativeText = "\(action.compactDescription)\n\n\(reason)"
-        // Deny is the default (Return/Escape): a keystroke meant for another app must never
-        // approve an irreversible action.
-        alert.addButton(withTitle: "Deny")
-        alert.addButton(withTitle: "Allow")
-        alert.buttons.last?.keyEquivalent = ""
-        lock.withLock { window = alert.window }
-        defer { lock.withLock { window = nil } }
-        return alert.runModal() == .alertSecondButtonReturn
+    /// A click on the bar, per the spec's table. Also fires for a click on the expanded panel's
+    /// step list, which collapses it.
+    func tapBar() {
+        // By the face on screen: listening and confirm show over an expanded panel.
+        if BarFace(phase: activity.phase, expanded: expanded) == .expanded { expanded = false; return }
+        switch activity.phase {
+        case .idle: if !listening { toggleListening() }
+        case .listening: if listening { voice.stop() }  // stops and sends what was heard
+        case .acting, .done, .paused, .error: expanded = true
+        case .confirm: break  // only its two buttons react
+        }
     }
 
-    /// Aborts the open alert (its `ask` returns false). Callable from any thread. `runModal`
-    /// runs inside a main-queue job, which blocks other main-queue/main-actor work until it
-    /// returns, so the abort goes through the run loop in common modes, which the modal loop
-    /// does service.
-    func withdraw() {
-        let main = CFRunLoopGetMain()
-        CFRunLoopPerformBlock(main, CFRunLoopMode.commonModes.rawValue) { [self] in
-            MainActor.assumeIsolated {
-                guard let w = lock.withLock({ window }), NSApp.modalWindow === w else { return }
-                NSApp.abortModal()
+    /// The idle bar's keyboard button: the expanded panel with the field focused. The panel is
+    /// made key now so the field's focus request lands.
+    func openKeyboard() {
+        expanded = true
+        bar?.beginEditing()
+    }
+
+    /// The expanded field gained or lost focus. Typing while the agent acts takes control back,
+    /// like typing in another app: the agent pauses before the panel takes the keyboard.
+    func fieldFocusChanged(_ focused: Bool) {
+        if focused {
+            userTookOver("keyboard")
+            bar?.beginEditing()
+        } else {
+            bar?.endEditing()
+        }
+    }
+
+    /// Return in the expanded field: the panel gives the keyboard back to the target app, then
+    /// the text goes out as a final utterance (a correction while acting).
+    func submitTyped() {
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        bar?.endEditing()
+        expanded = false
+        if let app = targetApp, !app.isTerminated { app.activate() }
+        task = text
+        run()
+        if task.isEmpty { typed = "" }
+    }
+
+    /// Allow / Deny in the bar. Allow is ignored during the gate's arming delay.
+    func answerConfirm(_ approved: Bool) {
+        guard let id = activity.confirm?.id, gate.openId == id, gate.answer(approved) else { return }
+        append("confirm \(id): \(approved ? "allowed" : "denied") in the bar")
+        activity.confirmEnded()
+    }
+
+    func openFix(_ link: FixLink) {
+        let pane = link == .accessibility ? "Privacy_Accessibility" : "Privacy_ScreenCapture"
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    /// The gate opened a prompt: show it on the bar (even if the user hid the bar) with a sound
+    /// and a haptic tap.
+    private func confirmOpened(id: String, action: Action, reason: String, labels: [String: String]) {
+        guard gate.openId == id else { return }  // withdrawn while this hop was queued
+        activity.confirmRequested(id: id, action: action, reason: reason, label: { labels[$0] })
+        barHidden = false
+        NSSound(named: "Funk")?.play()
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        append("confirm \(id): \(Self.loggable(action)) — asking in the bar (\(reason))")
+    }
+
+    /// The prompt resolved (answered, withdrawn or replaced). Leaves the bar alone if it already
+    /// moved on (a new command, an error, a new conversation).
+    private func confirmResolved(id: String) {
+        guard activity.phase == .confirm, activity.confirm?.id == id else { return }
+        activity.confirmEnded()
+    }
+
+    /// The panel lost key while the user was editing: they clicked elsewhere, which collapses it.
+    private func barLostKey() {
+        bar?.endEditing()
+        expanded = false
+    }
+
+    private func activityChanged() {
+        scheduleExpiry()
+        updateBar()
+    }
+
+    /// Done fades back to idle after 4 s, paused and error after 3 s. Entering any other phase (a
+    /// new command, listening) cancels the pending fade.
+    private func scheduleExpiry() {
+        let phase = activity.phase
+        defer { expiryPhase = phase; expiryLine = activity.line }
+        guard phase != expiryPhase || (phase == .error && activity.line != expiryLine) else { return }
+        expiry?.cancel()
+        expiry = nil
+        let seconds: UInt64
+        switch phase {
+        case .done: seconds = 4
+        case .paused, .error: seconds = 3
+        default: return
+        }
+        expiry = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.activity.expire()
+        }
+    }
+
+    /// The edge the user chose for the bar (`BarPlacement` default, "bottom" or "top").
+    private var storedPlacement: BarPlacement {
+        UserDefaults.standard.string(forKey: "BarPlacement").flatMap(BarPlacement.init(rawValue:)) ?? .bottom
+    }
+
+    /// Places the bar for the current activity and shows or hides it.
+    private func updateBar() {
+        guard let bar else { return }
+        let showWhenIdle = UserDefaults.standard.object(forKey: "BarShowWhenIdle") as? Bool ?? true
+        let wanted: Bool
+        switch activity.phase {
+        case .confirm, .listening: wanted = true
+        case .idle: wanted = !barHidden && (showWhenIdle || expanded)
+        case .acting, .done, .paused, .error: wanted = !barHidden
+        }
+        bar.relayout(placement: BarLayout.placement(preferred: storedPlacement, coveredByBar: activity.coveredByBar),
+                     screen: targetScreen())
+        if wanted {
+            if !bar.isVisible { bar.show() }
+            bar.contentSizeChanged()
+        } else if bar.isVisible {
+            bar.hide()
+        }
+    }
+
+    /// The screen of the target app's focused window, from the last frame read; nil keeps the
+    /// bar's current screen.
+    private func targetScreen() -> NSScreen? {
+        targetWindowFrame.flatMap { FloatingBarController.screen(forQuartzWindowFrame: $0) }
+    }
+
+    /// Reads the target app's focused window frame off the main actor (a synchronous AX call into
+    /// an app that may hang), then re-places the bar. Called when the target app changes and once
+    /// per command.
+    private func refreshTargetScreen() {
+        guard let pid = targetApp?.processIdentifier else { return }
+        targetFrameRequest += 1
+        let request = targetFrameRequest
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let frame = AXDesktop.focusedWindowFrame(pid: pid)
+            await MainActor.run { [self] in
+                guard let self, request == self.targetFrameRequest else { return }
+                self.targetWindowFrame = frame
+                self.updateBar()
             }
         }
-        CFRunLoopWakeUp(main)
+    }
+}
+
+/// Hands a confirm request's id from the session's event callback to its confirm handler.
+private final class PendingConfirmId: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: String?
+
+    func set(_ id: String) { lock.withLock { self.id = id } }
+
+    func take() -> String? {
+        lock.withLock {
+            defer { id = nil }
+            return id
+        }
     }
 }
 
@@ -570,6 +845,24 @@ final class HotKey {
 
 
 // MARK: - View
+
+/// The floating bar's content, bound to the model.
+struct BarRoot: View {
+    @ObservedObject var model: HUDModel
+
+    var body: some View {
+        BarView(activity: model.activity, level: model.level,
+                expanded: $model.expanded, typed: $model.typed,
+                onTapBar: { model.tapBar() },
+                onKeyboard: { model.openKeyboard() },
+                onStop: { model.stop() },
+                onConfirm: { model.answerConfirm($0) },
+                onSubmit: { model.submitTyped() },
+                onFieldFocus: { model.fieldFocusChanged($0) },
+                onNewConversation: { model.newConversation() },
+                onFix: { model.openFix($0) })
+    }
+}
 
 struct HUDView: View {
     @ObservedObject var model: HUDModel
