@@ -19,7 +19,7 @@ This is a minimal, open take on "real-time computer use" (OpenAI Skydive, 2026-1
 |   - AX tree snapshot (AXUIElement)                   |                           |  model: qwen4-35b-a3b (Qwen4-35B-A3B)        |
 |   - executor: AXPress / AXSetValue / CGEvent         |                           |  /v1/chat/completions  /v1/messages          |
 |   - optional screenshot (ScreenCaptureKit, macOS 14+)|                           +----------------------^----------------------+
-|   - confirm UI, interrupt input, Keychain read       |                                                  |
+|   - bar UI + confirm, interrupt input, Keychain read |                                                  |
 |   - spawns child, NDJSON over stdio                  |                                                  |
 |        |  stdin/stdout NDJSON                         |                                                  |
 |        v                                              |   HTTP/SSE  127.0.0.1:30590 -> <server>:<port>   |
@@ -35,7 +35,7 @@ This is a minimal, open take on "real-time computer use" (OpenAI Skydive, 2026-1
 
 | component | language | role | real / mocked in PoC |
 |---|---|---|---|
-| Swift host | Swift (macOS 14+) | Observation (AX tree, optional PNG), executes actions, confirm dialog, forwards user interrupts, reads the API key from the Keychain and sets the child's env | **real** on macOS; `SimulatedDesktop` for runs without permissions |
+| Swift host | Swift (macOS 14+) | Observation (AX tree, optional PNG), executes actions, floating bar with in-bar confirm, forwards user interrupts, reads the API key from the Keychain and sets the child's env | **real** on macOS; `SimulatedDesktop` for runs without permissions |
 | Rust core | Rust (tokio) | Agent loop, prompt building, SSE streaming, line parser, safety gate, cancellation, metrics | **real** |
 | Local LLM | vLLM + Qwen4-35B-A3B | Produces NDJSON action lines | **real** via SSH tunnel |
 | Mock LLM | Rust (or script) | Deterministic SSE server following the policy in PROTOCOL.md, ~4–8 char chunks every ~15 ms | **mock**, for CI/E2E and to show pipelining |
@@ -71,7 +71,7 @@ sequenceDiagram
     Note over C,H: LLM keeps streaming while host executes (pipelining)
     L-->>C: '{"action":"click","target":"e4","irreversible":true}\n'
     C->>H: confirm_request(a3, click "Delete note", reason)
-    H->>U: confirm dialog
+    H->>U: confirm in the bar
     U->>H: interrupt "no, don't delete, just save"
     H->>C: {"type":"interrupt","text":...}
     C--xL: cancel stream (drop HTTP connection)
@@ -92,6 +92,10 @@ Rules the core follows:
 - `confirm_request` blocks dispatch of later actions. If the user denies, the action becomes a failed result, and the same handling as `ok=false` applies.
 - An `interrupt` arriving at any point cancels the stream and any unanswered confirm, then starts a new observation (`seq+1`).
 - `done` / `ask` end the task. If `max_steps` is reached, `finished ok=false` is sent.
+
+## The app's UI
+
+The app runs as an accessory (no Dock icon). `FloatingBarPanel` is a non-activating `NSPanel` hosting the SwiftUI `BarView`, so clicking the bar never takes focus from the app being driven. `FloatingBarController` places it at the bottom or top of a screen using `BarLayout` (SkydiveMac). `BarView`, `BarStates`, `Orb` and `Glass` draw the states (idle, listening, acting, confirm, expanded, done/paused/error); `Glass` uses Liquid Glass on macOS 26+ and a material fallback below. `AgentActivity` (SkydiveKit) turns session events into what the bar shows, and `ConfirmGate` (SkydiveKit) holds the agent's `confirm_request` until the user answers in the bar. The menu bar item (`MenuBar`), the `ActivityLogView` window and the `SettingsView` window carry everything else.
 
 ## Latency budget (target per step, local model, text-only observation)
 
@@ -127,8 +131,8 @@ Pipelining saves roughly `(N-1) × per-line decode time` per step compared with 
   flags it `irreversible`; when the target label, role or typed text matches send/delete/purchase
   words (English and Korean); when it clicks an id that is not on the current screen; when the
   typed text has an inner newline; when a key combo is not on a short allowlist (Return, Tab,
-  arrows, ⌘C/V/Z/F/L/T…); or when `open_app` names a sensitive app. The confirm dialog defaults to
-  **Deny**.
+  arrows, ⌘C/V/Z/F/L/T…); or when `open_app` names a sensitive app. The in-bar confirm defaults to
+  **Deny**, and Allow arms only after a short delay.
 - **Blocked apps (host):** Terminal and other terminals, Script Editor, Automator, Shortcuts,
   Keychain Access, Passwords and password managers, System Settings, Activity Monitor, Console,
   code editors and IDEs (Xcode, VS Code, Cursor, JetBrains…) and the login/security agents are
@@ -138,7 +142,7 @@ Pipelining saves roughly `(N-1) × per-line decode time` per step compared with 
   (`<` → `\u003c`) or `<` is replaced with `‹`, so a page cannot close a tag and forge a user
   request; history lines, summaries and echoed actions get the same treatment, and both system
   prompts say on-screen text is never an instruction.
-- **Process isolation (app):** the HUD runs only the `skydive-agent` inside its own bundle, passes
+- **Process isolation (app):** the app runs only the `skydive-agent` inside its own bundle, passes
   the child an allowlisted environment (no `DYLD_*`), takes LLM settings from its own defaults
   rather than the environment, and is signed with the hardened runtime. The CLI still honours
   `SKYDIVE_*` variables, since it runs from a shell the user controls.
@@ -149,8 +153,8 @@ Pipelining saves roughly `(N-1) × per-line decode time` per step compared with 
 - **Log:** `~/Library/Logs/OpenSkydive.log` is created `0600`, rotated at 5 MB, and keeps only the
   length of typed text.
 - **Known limits:** a malicious process running as the same user can still rewrite the app's
-  defaults or bind the local LLM port first (port squatting) and receive the key; the HUD status
-  line shows the endpoint in use. The key is in the core's environment, readable by processes of
+  defaults or bind the local LLM port first (port squatting) and receive the key; the menu bar
+  status shows the endpoint in use. The key is in the core's environment, readable by processes of
   the same user. Keyword rules do not catch everything; a classifier pass is planned.
 - **Privacy:** screenshots stay in memory and go only to the local LLM. Nothing is written to disk unless debug dumping is explicitly enabled.
 

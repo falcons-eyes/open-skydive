@@ -115,7 +115,7 @@ cold prefill. It is done while idle if possible, and is the only point where the
 
 The current goal is "the latest `<said>` that has not been finished". A new utterance while
 acting cancels the stream, appends `<said>`, and re-plans. That is the interrupt, with no
-separate message type. `done`/`ask` emit `finished` and return to idle. Stop on the HUD sends
+separate message type. `done`/`ask` emit `finished` and return to idle. Stop on the bar sends
 `user_activity` (pause) instead of killing the agent, so the context survives.
 
 ### 2.3 Start before the user finishes (warm-up)
@@ -187,15 +187,15 @@ Security notes:
 - Action ids are unique for the whole session (`t{call}a{n}`), so a late `confirm` or
   `action_result` for an earlier action can never be taken for a new one. When an interrupt or a
   takeover drops a pending confirmation, the core ignores any later answer to it; the host should
-  close its dialog when the state leaves `acting`.
+  close its in-bar confirm when the state leaves `acting`.
 
 Host implementation notes (mac/, `LiveSession`, `FrameDiffer`, `ScreenWatcher`, `InputMonitor`):
 - `regions` is left out when no screen watcher runs (unknown), and `[]` means watched, nothing changed.
 - Settling waits at least one frame (250 ms at 4 fps): the change an action causes only shows in
   the next captured frame.
-- The watcher excludes the HUD's own windows (its scrolling log would never settle) and the cursor.
-- While a confirm dialog is open the host holds later actions and observation requests in order; a
-  takeover, a new final utterance, Stop or a non-acting `state` withdraws the dialog unanswered.
+- The watcher excludes the app's own windows (the bar and the log window would never settle) and the cursor.
+- While the in-bar confirm is open the host holds later actions and observation requests in order; a
+  takeover, a new final utterance, Stop or a non-acting `state` withdraws the confirm unanswered.
 - The takeover drop rule only arms while the core acts (or a final utterance was just sent): an idle
   core ignores `user_activity` and sends no `state`, so arming it then would drop the next command.
 - `mac/Tests/.../LiveIntegrationTests` runs Swift `LiveSession` against the real Rust core and the

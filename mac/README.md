@@ -5,10 +5,10 @@ Swift package `OpenSkydive`: the host side of open-skydive. It spawns the Rust c
 
 | target | what | platforms |
 |---|---|---|
-| `SkydiveKit` | protocol types, `AgentBridge` (child process + pipes), `Session` driver, `Desktop` protocol, `SimulatedDesktop` (the sim Notes + Browser apps), `LLMConfig` (API key from env / Keychain) | macOS, Linux |
-| `SkydiveMac` | `AXDesktop`: Accessibility-tree observation, AXPress / CGEvent click, type, keys, scroll, `open_app`, optional ScreenCaptureKit screenshot | macOS (empty module elsewhere) |
+| `SkydiveKit` | protocol types, `AgentBridge` (child process + pipes), `Session` driver, `Desktop` protocol, `SimulatedDesktop` (the sim Notes + Browser apps), `LLMConfig` (API key from env / Keychain), `AgentActivity` (what the bar shows), `ConfirmGate` (the in-bar confirm) | macOS, Linux |
+| `SkydiveMac` | `AXDesktop`: Accessibility-tree observation, AXPress / CGEvent click, type, keys, scroll, `open_app`, optional ScreenCaptureKit screenshot; `BarLayout` (where the bar sits on a screen) | macOS (empty module elsewhere) |
 | `skydive` | CLI | macOS, Linux (`--sim` only) |
-| `SkydiveApp` | floating SwiftUI HUD (task, Run/Stop, New conversation, live log, interrupt field) | macOS (prints a notice elsewhere) |
+| `SkydiveApp` | accessory app (no Dock icon): the floating bar, a menu bar item, the activity log and Settings windows | macOS (prints a notice elsewhere) |
 
 ## Build the core first
 
@@ -28,7 +28,7 @@ SKYDIVE_LLM_BASE_URL=http://127.0.0.1:30590/v1 swift run skydive --sim --task "�
 
 # real desktop (frontmost app), real LLM
 swift run skydive --task "Open Notes and write 'hello'"
-swift run SkydiveApp            # HUD window
+swift run SkydiveApp            # floating bar + menu bar item
 ```
 
 Options: `--task` (repeatable), `--interactive`, `--sim`, `--yes` (auto-approve irreversible actions; otherwise you are asked y/N),
@@ -73,10 +73,24 @@ then sees the earlier tasks and follow-ups like "뒤로 가서 mac 폴더 열어
   one per line, in the same conversation. `/reset` forgets the conversation; an empty line or
   EOF quits. A per-task summary and the final state (the simulated desktop's Notes and Browser
   state with `--sim`) are printed at the end.
-- **HUD app:** the agent is started on the first command and kept running. A command given while
-  idle continues the conversation; one given while a task runs is still sent as a correction
-  (`interrupt`). **New conversation** sends `reset`. **Stop** terminates the agent (the next
-  command starts a new one, with a fresh conversation); quitting the app shuts it down.
+- **App:** the agent is started on the first command and kept running. A command given while
+  idle continues the conversation; one given while a task runs is sent as a correction. **새 대화**
+  (New conversation, in the expanded bar or the menu bar item) sends `reset`. **멈춤** (Stop) pauses
+  the agent and keeps its context; quitting the app shuts it down.
+
+### The floating bar
+
+`FloatingBarPanel` is a borderless, non-activating `NSPanel` hosting the SwiftUI `BarView`, so
+clicking it never takes key focus from the app being driven; `FloatingBarController` pins it to the
+bottom or top of a screen using `BarLayout` and resizes it with its content. `BarStates` holds one
+face per state (idle, listening, acting, confirm, expanded, done/paused/error), `Orb` the status
+orb, and `Glass` the background: Liquid Glass on macOS 26+, a material with a hairline edge below
+that. The model feeds `AgentActivity` from the live session's events. A gated action becomes a
+confirm in the bar, awaited through `ConfirmGate`: Deny always works, Allow arms 0.6 s after the
+prompt is shown, and the detail line comes from the host, not from the target app's labels.
+`MenuBar` (status, 새 대화, 활동 로그 열기…, 설정…, hide/show the bar, quit), `ActivityLogView` and
+`SettingsView` make up the rest of the UI. The defaults `BarPlacement` and `BarShowWhenIdle` are
+read by the app and edited in Settings.
 
 The simulated desktop (`--sim`) has two apps, `Notes` (front at start) and `Browser` (a fake file
 browser of this repo with Back and navigation-dependent element ids); `open_app` switches.
@@ -99,7 +113,7 @@ SKYDIVE_LLM_BASE_URL=http://127.0.0.1:30590/v1 swift run skydive --task "메모�
 `Session` sends `start`, answers each `request_observation` from the `Desktop`, and executes every
 `action` the moment its line arrives, while the core's LLM is still streaming. It replies
 `action_result` for each one. A `confirm_request` goes to the confirmation handler (CLI prompt,
-`--yes`, or an alert in the HUD) and is answered with `confirm`. If approved, the core then sends
+`--yes`, or the in-bar confirm in the app) and is answered with `confirm`. If approved, the core then sends
 the action as a normal `action` with the same id. The run ends on `finished`; on `error` the session keeps reading until the `finished` that
 follows it and then throws, so nothing stale is left for the next run. `Session.run` may be
 called again for the next command (never concurrently); action ids restart per task, so the

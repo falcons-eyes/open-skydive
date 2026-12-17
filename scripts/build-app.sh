@@ -33,6 +33,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>LSUIElement</key><true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Open Skydive listens to your spoken commands (e.g. "TextEdit 새 문서에 안녕 이라고 써줘").</string>
   <key>NSSpeechRecognitionUsageDescription</key>
