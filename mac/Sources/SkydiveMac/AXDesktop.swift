@@ -403,7 +403,12 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             // Web content: a real click. AXPress is not a user gesture to the page, so a link that
             // opens a new tab (Naver's 뉴스) "succeeded" and did nothing. Only when a hit test at
             // the element's current center finds this very element (see verifiedClickPoint).
-            if lock.withLock({ webIds.contains(target) }), let hit = Self.verifiedClickPoint(for: el) {
+            let isWeb = lock.withLock { webIds.contains(target) }
+            let webHit = isWeb ? Self.verifiedClickPoint(for: el) : nil
+            if isWeb, webHit == nil, Self.barCover(at: Self.centerPoint(of: el)) {
+                return .failure("\(target) \(AgentActivity.coveredByBarReason)")
+            }
+            if let hit = webHit {
                 if pointerMode == .virtual {
                     // Chromium drops pid-targeted clicks: click for real, then give the cursor back.
                     guard !VirtualMouse.userButtonDown else { return .failure("the user is holding the mouse button; not clicking") }
@@ -423,7 +428,9 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
                 Self.click(at: hit.point)
                 return .success
             }
-            return focused ? .success : .failure("\(target) cannot be pressed and is covered or off-screen")
+            if focused { return .success }
+            if Self.barCover(at: Self.centerPoint(of: el)) { return .failure("\(target) \(AgentActivity.coveredByBarReason)") }
+            return .failure("\(target) cannot be pressed and is covered or off-screen")
 
         case .typeText(let text):
             await focusTargetIfNeeded()
@@ -446,6 +453,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
                 // user's cursor happens to be.
                 point = currentTarget().flatMap { Self.focusedWindowFrame(pid: $0.processIdentifier) }.map { CGPoint(x: $0.midX, y: $0.midY) }
             }
+            if let p = point, Self.barCover(at: p) { return .failure("scroll \(AgentActivity.coveredByBarReason)") }
             if pointerMode == .virtual, let p = point, let w = VirtualMouse.topWindow(at: p),
                w.pid != ProcessInfo.processInfo.processIdentifier {
                 notifyPointer(.scroll(p))
@@ -497,6 +505,30 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         // Only ids of the latest observation: an element seen on an earlier screen (scrolled away,
         // in a closed panel) must not be pressable by id. `elementById` only keeps ids stable.
         return elementMap[id]
+    }
+
+    /// The label of an element of the latest observation, derived the way observation does, or nil.
+    public func label(forId id: String) -> String? {
+        guard let el = element(id) else { return nil }
+        var label = Self.label(of: el)
+        if label.isEmpty {
+            let role = Self.compactRole(Self.stringAttr(el, "AXRole") ?? "AXUnknown")
+            if Self.textBearingRoles.contains(role) {
+                label = ElementBudget.derivedLabel(fromTexts: Self.descendantTexts(el, depth: 3))
+            }
+        }
+        return label.isEmpty ? nil : label
+    }
+
+    /// True when the topmost window at `p` is one of our own (the floating bar).
+    static func barCover(at p: CGPoint) -> Bool {
+        VirtualMouse.topWindow(at: p)?.pid == getpid()
+    }
+
+    /// Live center of `el`'s frame; a far off-screen point when it has none, so nothing can match.
+    static func centerPoint(of el: AXUIElement) -> CGPoint {
+        guard let f = frame(of: el) else { return CGPoint(x: -99999, y: -99999) }
+        return CGPoint(x: f.midX, y: f.midY)
     }
 
     private func frame(_ id: String) -> CGRect? {
@@ -588,7 +620,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     /// hit test at that point returns `el` or one of its descendants.
     static func verifiedClickPoint(for el: AXUIElement) -> (point: CGPoint, window: WindowHit)? {
         guard let f = frame(of: el), f.width >= 1, f.height >= 1, let pid = pid(of: el) else { return nil }
-        let p = CGPoint(x: f.midX, y: f.midY)
+        let p = centerPoint(of: el)
         guard let window = VirtualMouse.topWindow(at: p), window.pid == pid else { return nil }
         let app = AXUIElementCreateApplication(pid)
         var hit: AXUIElement?

@@ -90,6 +90,7 @@ public final class VoiceInput: @unchecked Sendable {
     // MARK: Live microphone
 
     public func listen(onPartial: @escaping (String) -> Void,
+                       onLevel: ((Float) -> Void)? = nil,
                        onFinal: @escaping (Result<String, Error>) -> Void) throws {
         guard let recognizer, recognizer.isAvailable else {
             throw VoiceError.recognizerUnavailable(locale.identifier)
@@ -108,8 +109,16 @@ public final class VoiceInput: @unchecked Sendable {
             throw VoiceError.audio("no microphone input (format \(format))")
         }
         input.removeTap(onBus: 0)
+        // Touched only on the audio thread.
+        let levelGate = LevelGate()
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             request.append(buffer)
+            guard let onLevel, levelGate.shouldEmit(), let ch = buffer.floatChannelData?[0] else { return }
+            let n = Int(buffer.frameLength)
+            guard n > 0 else { return }
+            var sum: Float = 0
+            for i in 0..<n { sum += ch[i] * ch[i] }
+            onLevel(Self.normalizedLevel(rms: (sum / Float(n)).squareRoot()))
         }
         engine.prepare()
         do { try engine.start() } catch {
@@ -142,6 +151,24 @@ public final class VoiceInput: @unchecked Sendable {
             } else if let error {
                 self.finish(error: error)
             }
+        }
+    }
+
+    /// Mic level for the orb: dB mapping, -50 dB -> 0 and 0 dB -> 1, clamped.
+    public static func normalizedLevel(rms: Float) -> Float {
+        guard rms > 0 else { return 0 }
+        let db = 20 * log10(rms)
+        return min(1, max(0, (db + 50) / 50))
+    }
+
+    /// Lets at most one level callback through per 33 ms. Used from the audio thread only.
+    private final class LevelGate: @unchecked Sendable {
+        private var last: UInt64 = 0
+        func shouldEmit() -> Bool {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now &- last >= 33_000_000 else { return false }
+            last = now
+            return true
         }
     }
 

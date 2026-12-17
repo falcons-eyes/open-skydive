@@ -24,5 +24,21 @@ final class VirtualMouseTests: XCTestCase {
         XCTAssertEqual(AXDesktop().pointerMode, .virtual)
         XCTAssertEqual(AXDesktop(pointerMode: .system).pointerMode, .system)
     }
+
+    func testNormalizedLevelBounds() {
+        XCTAssertEqual(VoiceInput.normalizedLevel(rms: 0), 0)
+        XCTAssertEqual(VoiceInput.normalizedLevel(rms: -1), 0)
+        XCTAssertEqual(VoiceInput.normalizedLevel(rms: 1), 1)
+        XCTAssertEqual(VoiceInput.normalizedLevel(rms: 4), 1)
+        let mid = VoiceInput.normalizedLevel(rms: 0.01)
+        XCTAssertGreaterThan(mid, 0)
+        XCTAssertLessThan(mid, 1)
+        XCTAssertLessThan(VoiceInput.normalizedLevel(rms: 0.001), mid)
+        XCTAssertGreaterThan(VoiceInput.normalizedLevel(rms: 0.1), mid)
+    }
+
+    func testBarCoverIsFalseWhereNoOwnWindow() {
+        XCTAssertFalse(AXDesktop.barCover(at: CGPoint(x: -99999, y: -99999)))
+    }
 }
 #endif
