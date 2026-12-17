@@ -40,9 +40,14 @@ final class FloatingBarPanel: NSPanel {
     override var canBecomeKey: Bool { allowsKey }
     override var canBecomeMain: Bool { false }
 
+    /// Events the agent posted (tagged `AXDesktop.syntheticEventTag`) are dropped first, whatever
+    /// their type: the agent types into the key window, and the panel may be key (the user just
+    /// clicked the field) before `user_activity` pauses the agent, so its keystrokes, and a "\n"
+    /// that would submit them as the user's command, must never reach the field.
     /// A click on the text field makes the panel key first, so the field can take focus (and report
     /// it through `onFieldFocus`). Clicks anywhere else leave the panel non-key.
     override func sendEvent(_ event: NSEvent) {
+        if AXDesktop.isSynthetic(event) { return }
         if event.type == .leftMouseDown, !allowsKey, hitsEditableText(event) {
             allowsKey = true
             makeKey()
@@ -251,14 +256,6 @@ final class FloatingBarController {
 }
 
 extension FloatingBarController {
-    /// The screen showing the target app's focused window, else `NSScreen.main`. Makes a synchronous
-    /// AX call into the target app; if it may hang, read `AXDesktop.focusedWindowFrame(pid:)` off the
-    /// main actor and pass the frame to `screen(forQuartzWindowFrame:)` instead.
-    static func screen(forTargetPid pid: pid_t?) -> NSScreen? {
-        guard let pid, let frame = AXDesktop.focusedWindowFrame(pid: pid) else { return NSScreen.main }
-        return screen(forQuartzWindowFrame: frame)
-    }
-
     /// The screen with the largest share of a window frame given in global Quartz coordinates
     /// (top-left origin, as AX reports it), else the one holding its center, else `NSScreen.main`.
     static func screen(forQuartzWindowFrame frame: CGRect) -> NSScreen? {

@@ -58,7 +58,8 @@ struct SettingsView: View {
                     Link("설정 방법", destination: Self.setupURL)
                 }
             } footer: {
-                Text("새 대화부터 적용돼요").font(.footnote).foregroundStyle(.secondary)
+                Text("새 대화부터 적용돼요. SSH host나 forward를 바꾸면 이미 열린 터널이 닫힌 뒤에 적용돼요.")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
 
             Section {

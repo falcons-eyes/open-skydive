@@ -559,7 +559,7 @@ final class HUDModel: ObservableObject {
         let confirm: LiveSession.ConfirmHandler = { [weak self] action, reason in
             // The pump reports the request, with its id, right before it calls this handler.
             guard let id = confirmIds.take() else { return false }
-            // Off the main actor: reading a label or role is an AX call into the target app.
+            // Off the main actor: reading the role is an AX call into the target app.
             let labels = Self.labels(for: action, desktop: desktop)
             let detail = AgentActivity.confirmDetail(for: action, role: Self.role(for: action, desktop: desktop))
             let model = self
@@ -598,8 +598,8 @@ final class HUDModel: ObservableObject {
         return live
     }
 
-    /// Element labels an event or confirm request needs (the click target's), keyed by id. Reads
-    /// the target app over AX, so it runs off the main actor: a hung app must not stall the bar.
+    /// Element labels an event or confirm request needs (the click target's), keyed by id, as the
+    /// latest observation gave them. A lookup in `AXDesktop`: no AX call on the agent's path.
     nonisolated private static func labels(for action: Action, desktop: AXDesktop) -> [String: String] {
         guard case .click(let target) = action.kind, let label = desktop.label(forId: target) else { return [:] }
         return [target: label]
@@ -925,8 +925,10 @@ final class HUDModel: ObservableObject {
         AppDefaults.store.object(forKey: "BarShowWhenIdle") as? Bool ?? true
     }
 
-    /// Some default changed (the Settings window, or `defaults write`). Re-places or hides the bar
+    /// A default changed through this process (the Settings window). Re-places or hides the bar
     /// right away if its placement or idle visibility changed; the other keys apply later.
+    /// `defaults write` from another process posts no notification, so it applies only at the
+    /// next `updateBar()`.
     private func defaultsChanged() {
         guard bar != nil, storedPlacement != appliedPlacement || storedShowWhenIdle != appliedShowWhenIdle
         else { return }
@@ -1026,7 +1028,7 @@ struct BarRoot: View {
     @ObservedObject var model: HUDModel
 
     var body: some View {
-        BarView(activity: model.activity, level: model.level,
+        BarView(activity: model.activity, level: model.level, acting: model.acting,
                 expanded: $model.expanded, typed: $model.typed,
                 onTapBar: { model.tapBar() },
                 onKeyboard: { model.openKeyboard() },

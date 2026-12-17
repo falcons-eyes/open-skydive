@@ -33,6 +33,8 @@ struct BarView: View {
     let activity: AgentActivity
     /// Microphone level, 0…1.
     let level: Float
+    /// The agent is acting (`HUDModel.acting`): "새 대화" is disabled, as in the menu.
+    let acting: Bool
     @Binding var expanded: Bool
     @Binding var typed: String
     let onTapBar: () -> Void
@@ -56,13 +58,14 @@ struct BarView: View {
     @State private var focusFieldOnExpand = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(activity: AgentActivity, level: Float, expanded: Binding<Bool>, typed: Binding<String>,
+    init(activity: AgentActivity, level: Float, acting: Bool, expanded: Binding<Bool>, typed: Binding<String>,
          onTapBar: @escaping () -> Void, onKeyboard: @escaping () -> Void, onStop: @escaping () -> Void,
          onConfirm: @escaping (Bool) -> Void, onSubmit: @escaping () -> Void,
          onFieldFocus: @escaping (Bool) -> Void, onNewConversation: @escaping () -> Void,
          onFix: @escaping (FixLink) -> Void) {
         self.activity = activity
         self.level = level
+        self.acting = acting
         self._expanded = expanded
         self._typed = typed
         self.onTapBar = onTapBar
@@ -99,6 +102,9 @@ struct BarView: View {
         .animation(morphAnimation, value: activity.phase)
         .animation(morphAnimation, value: expanded)
         .onChange(of: fieldFocused) { onFieldFocus($0) }
+        // A keyboard-button request that never reached the field must not focus it on a later,
+        // unrelated expand.
+        .onChange(of: expanded) { if !$0 { focusFieldOnExpand = false } }
         .task(id: activity.confirm?.id) { announceConfirm() }
     }
 
@@ -120,7 +126,7 @@ struct BarView: View {
         case .done, .paused, .error:
             OutcomeFace(activity: activity, status: status, onFix: onFix)
         case .expanded:
-            ExpandedFace(activity: activity, level: level, expanded: $expanded, typed: $typed,
+            ExpandedFace(activity: activity, level: level, acting: acting, expanded: $expanded, typed: $typed,
                          focus: $fieldFocused, focusOnAppear: $focusFieldOnExpand,
                          onTapBar: onTapBar, onSubmit: onSubmit, onNewConversation: onNewConversation,
                          onFix: onFix)

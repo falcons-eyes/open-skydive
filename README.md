@@ -70,7 +70,7 @@ OpenAI가 소개한 실시간 computer use(Skydive)를 보고 그 속도가 어�
 
 ## 필요한 것
 
-- macOS 14 이상 (Apple Silicon 권장), Xcode 또는 Swift 5.9+ 도구
+- macOS 13 이상 (Apple Silicon 권장), Xcode 또는 Swift 5.9+ 도구
 - Rust (stable, `cargo`)
 - OpenAI 또는 Anthropic 호환 API를 제공하는 LLM 서버. 개발에는 vLLM으로 띄운
   `qwen4-35b-a3b`를 썼습니다. 서버 없이도 아래 체험은 할 수 있습니다.
@@ -211,8 +211,9 @@ CLI는 셸 환경변수(`SKYDIVE_LLM_BASE_URL`, `SKYDIVE_LLM_MODEL`, `SKYDIVE_LL
 | `BarShowWhenIdle` | (앱 전용) | 켜짐 (끄면 대기 중에는 바를 숨김) |
 
 설정 창(메뉴 막대의 **설정…**)은 위 표의 값을 같은 defaults에 씁니다. 바 위치와 대기 중 표시는 바로
-적용되고, LLM 관련 값은 새 대화부터, 스크린샷과 시스템 커서는 앱을 다시 열면 적용됩니다. API 키는
-키체인에만 있고 설정 창에 보이지 않습니다. `SKYDIVE_*` 환경변수는 CLI만 읽습니다. 앱은 읽지 않습니다.
+적용되고, LLM 관련 값은 새 대화부터, 스크린샷과 시스템 커서는 앱을 다시 열면 적용됩니다. SSH 호스트나
+포워딩을 바꾸면 이미 열린 터널이 닫힌 뒤에 적용됩니다. API 키는 키체인에만 있고 설정 창에 보이지
+않습니다. `SKYDIVE_*` 환경변수는 CLI만 읽습니다. 앱은 읽지 않습니다.
 
 ## 어떻게 빠른가
 

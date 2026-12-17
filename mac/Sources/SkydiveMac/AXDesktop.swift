@@ -33,8 +33,22 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     /// the executor's input from the user's.
     public static let syntheticEventTag: Int64 = 0x5D1E
 
+    /// Whether an event was posted by this desktop (its `eventSourceUserData` is
+    /// `syntheticEventTag`). Events with no CGEvent behind them are the user's or AppKit's.
+    public static func isSynthetic(_ event: NSEvent) -> Bool {
+        isSynthetic(sourceUserData: event.cgEvent?.getIntegerValueField(.eventSourceUserData))
+    }
+
+    /// `isSynthetic(_:)` on the raw field value; nil (no CGEvent) is never synthetic.
+    public static func isSynthetic(sourceUserData: Int64?) -> Bool {
+        sourceUserData == syntheticEventTag
+    }
+
     private let lock = NSLock()
     private var elementMap: [String: AXUIElement] = [:]
+    /// Labels of the latest observation's elements, by id (only non-empty ones), as observation
+    /// derived them. Lets `label(forId:)` answer without an AX call.
+    private var labelMap: [String: String] = [:]
     private var frameMap: [String: CGRect] = [:]
     /// Ids of elements inside web content (below an AXWebArea) in the last observation.
     private var webIds: Set<String> = []
@@ -193,13 +207,22 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         return blockedBundleIds.contains { id.hasPrefix($0) }
     }
 
+    /// Open Skydive's own bundle id. `open_app` never opens or activates the app itself.
+    public static let ownBundleId = "dev.falconeyes.openskydive"
+
+    /// Whether an app is Open Skydive itself: its bundle id, or this process (an unbundled
+    /// `swift run` build has no bundle id).
+    public static func isOwnApp(bundleId: String?, pid: pid_t?, ownPid: pid_t = getpid()) -> Bool {
+        bundleId == ownBundleId || pid == ownPid
+    }
+
     public func observe() async -> Observation {
         guard let app = currentTarget() else {
             return Observation(app: "", ui: [], note: "no frontmost application")
         }
         let appName = app.localizedName ?? app.bundleIdentifier ?? "pid \(app.processIdentifier)"
         if Self.isBlocked(app) {
-            lock.withLock { elementMap = [:]; frameMap = [:]; webIds = [] }
+            lock.withLock { elementMap = [:]; labelMap = [:]; frameMap = [:]; webIds = [] }
             return Observation(app: appName, ui: [],
                                note: "\(appName) is blocked for the agent (it can run commands or holds secrets); ask the user to do this step")
         }
@@ -263,6 +286,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         let keep = ElementBudget.select(candidates, max: maxElements)
         var elements: [Element] = []
         var map: [String: AXUIElement] = [:]
+        var labels: [String: String] = [:]
         var frames: [String: CGRect] = [:]
         var web: Set<String> = []
         lock.withLock {
@@ -287,6 +311,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
                 var e = found[i].element
                 e.id = id
                 map[id] = ax
+                if !e.label.isEmpty { labels[id] = e.label }
                 if let f = found[i].frame { frames[id] = f }
                 if candidates[i].inWeb { web.insert(id) }
                 elements.append(e)
@@ -296,6 +321,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
                 elementById = map
             }
             elementMap = map
+            labelMap = labels
             frameMap = frames
             webIds = web
         }
@@ -510,17 +536,10 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         return elementMap[id]
     }
 
-    /// The label of an element of the latest observation, derived the way observation does, or nil.
+    /// The label the latest observation gave an element, or nil if it had none or no such element.
+    /// A lookup under the lock: no AX call, so it's cheap on the agent's critical path.
     public func label(forId id: String) -> String? {
-        guard let el = element(id) else { return nil }
-        var label = Self.label(of: el)
-        if label.isEmpty {
-            let role = Self.compactRole(Self.stringAttr(el, "AXRole") ?? "AXUnknown")
-            if Self.textBearingRoles.contains(role) {
-                label = ElementBudget.derivedLabel(fromTexts: Self.descendantTexts(el, depth: 3))
-            }
-        }
-        return label.isEmpty ? nil : label
+        lock.withLock { labelMap[id] }
     }
 
     /// The role of an element of the latest observation for the confirm prompt: its compact role
@@ -788,7 +807,9 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         if let running = NSWorkspace.shared.runningApplications.first(where: {
             $0.localizedName?.lowercased() == lower && $0.activationPolicy == .regular
         }) {
-            if isBlocked(running) { return (.failure("\(name) is blocked for the agent"), nil) }
+            if isBlocked(running) || isOwnApp(bundleId: running.bundleIdentifier, pid: running.processIdentifier) {
+                return (.failure("\(name) is blocked for the agent"), nil)
+            }
             await activate(running)
             return (.success, running.processIdentifier)
         }
@@ -799,7 +820,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             .first(where: { fm.fileExists(atPath: $0.path) }) else {
             return (.failure("application not found: \(name)"), nil)
         }
-        if let id = Bundle(url: url)?.bundleIdentifier, blockedBundleIds.contains(where: { id.hasPrefix($0) }) {
+        if let id = Bundle(url: url)?.bundleIdentifier, isBlocked(bundleId: id) || isOwnApp(bundleId: id, pid: nil) {
             return (.failure("\(name) is blocked for the agent"), nil)
         }
         let config = NSWorkspace.OpenConfiguration()

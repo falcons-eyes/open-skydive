@@ -194,6 +194,8 @@ struct OutcomeFace: View {
 struct ExpandedFace: View {
     let activity: AgentActivity
     let level: Float
+    /// Disables "새 대화" while the agent acts, like the menu item.
+    let acting: Bool
     @Binding var expanded: Bool
     @Binding var typed: String
     var focus: FocusState<Bool>.Binding
@@ -216,6 +218,8 @@ struct ExpandedFace: View {
                     Spacer(minLength: 8)
                     Button("새 대화", action: onNewConversation)
                         .buttonStyle(BarButtonStyle(kind: .secondary))
+                        .disabled(acting)
+                        .opacity(acting ? 0.4 : 1) // BarButtonStyle doesn't dim a disabled button
                 }
                 ForEach(Array(activity.steps.suffix(Self.maxSteps))) { StepRow(step: $0) }
                 currentRow

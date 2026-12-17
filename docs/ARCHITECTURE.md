@@ -35,7 +35,7 @@ This is a minimal, open take on "real-time computer use" (OpenAI Skydive, 2026-1
 
 | component | language | role | real / mocked in PoC |
 |---|---|---|---|
-| Swift host | Swift (macOS 14+) | Observation (AX tree, optional PNG), executes actions, floating bar with in-bar confirm, forwards user interrupts, reads the API key from the Keychain and sets the child's env | **real** on macOS; `SimulatedDesktop` for runs without permissions |
+| Swift host | Swift (macOS 13+) | Observation (AX tree, optional PNG), executes actions, floating bar with in-bar confirm, forwards user interrupts, reads the API key from the Keychain and sets the child's env | **real** on macOS; `SimulatedDesktop` for runs without permissions |
 | Rust core | Rust (tokio) | Agent loop, prompt building, SSE streaming, line parser, safety gate, cancellation, metrics | **real** |
 | Local LLM | vLLM + Qwen4-35B-A3B | Produces NDJSON action lines | **real** via SSH tunnel |
 | Mock LLM | Rust (or script) | Deterministic SSE server following the policy in PROTOCOL.md, ~4–8 char chunks every ~15 ms | **mock**, for CI/E2E and to show pipelining |
