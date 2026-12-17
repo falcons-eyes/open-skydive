@@ -3,6 +3,7 @@
 #if os(macOS)
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 import SkydiveKit
@@ -20,6 +21,16 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     public var screenshots: Bool
     /// How clicks and scrolls reach apps (see `PointerMode`). Default: the agent's own pointer.
     public let pointerMode: PointerMode
+    /// Attach an image of the target window when its UI tree is too sparse to act on
+    /// (`WindowView`), so the model can point into it. Needs Screen Recording (macOS 14+).
+    public var vision: Bool {
+        get { lock.withLock { _vision } }
+        set { lock.withLock { _vision = newValue } }
+    }
+    private var _vision = false
+    /// The screen frame (global points, top-left origin) the latest observation's window image
+    /// shows; nil when it attached none. `click_at`, `move_to` and `drag` map into it.
+    private var viewFrame: CGRect?
 
     /// Called (on the acting thread) where each click or scroll lands, before it is sent, so the
     /// app can draw the agent's cursor there.
@@ -111,6 +122,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         if let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] {
             for w in list {
                 guard (w[kCGWindowLayer as String] as? Int) == 0,
+                      Self.isDocumentSized(w[kCGWindowBounds as String] as? NSDictionary),
                       let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                       pid != me,
                       let app = NSRunningApplication(processIdentifier: pid),
@@ -122,6 +134,14 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             return app.processIdentifier
         }
         return nil
+    }
+
+    /// Whether a window is big enough to be what the user works in. Apps keep small floating
+    /// windows at the normal layer (Claude's 42×42 launcher button): one of those on top must not
+    /// make its app the target instead of the window the user is looking at.
+    static func isDocumentSized(_ bounds: NSDictionary?) -> Bool {
+        guard let bounds, let r = CGRect(dictionaryRepresentation: bounds) else { return false }
+        return r.width >= 120 && r.height >= 90
     }
 
     private func currentTarget() -> NSRunningApplication? {
@@ -231,8 +251,10 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         await exposeWebContent(axApp, pid: app.processIdentifier)
 
         var root = axApp
+        var windowFrame: CGRect?
         if let win = Self.elementAttr(axApp, "AXFocusedWindow") ?? Self.elementAttr(axApp, "AXMainWindow") {
             root = win
+            windowFrame = Self.frame(of: win)
         }
         let visible = Self.frame(of: root).map(Self.rounded)
 
@@ -345,6 +367,14 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         } else if screenshots {
             obs.screenshotPngB64 = await Self.screenshotPNGBase64()
         }
+        if let windowFrame, let watcher { await watcher.follow(frame: windowFrame) }
+        var view: CGRect?
+        if vision, let windowFrame, WindowView.wantsImage(roles: elements.map(\.role)),
+           let shot = await WindowView.capture(frame: windowFrame) {
+            obs.window = Crop(rect: Self.rounded(shot.frame), jpegB64: shot.jpegB64)
+            view = shot.frame
+        }
+        lock.withLock { viewFrame = view }
         return obs
     }
 
@@ -354,7 +384,14 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     /// runs; otherwise reads a cheap signature of the target window's AX tree every 120 ms until
     /// two consecutive reads match (no Screen Recording permission needed).
     public func waitForSettle(maxMs: UInt64) async -> UInt64 {
-        if let watcher, watcher.isRunning { return await watcher.waitForSettle(maxMs: maxMs) }
+        if let watcher, watcher.isRunning {
+            // Watch the display the target window is on (several monitors): a stream of another
+            // display would report "settled" while the target is still changing.
+            if let pid = currentTarget()?.processIdentifier, let f = Self.focusedWindowFrame(pid: pid) {
+                await watcher.follow(frame: f)
+            }
+            return await watcher.waitForSettle(maxMs: maxMs)
+        }
         let start = FrameDiffer.monotonicMs()
         func elapsed() -> UInt64 { FrameDiffer.monotonicMs() - start }
         var last = treeSignature()
@@ -460,7 +497,15 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
 
         case .typeText(let text):
             await focusTargetIfNeeded()
-            Self.typeText(text)
+            // An app that draws its own UI (it needed a window image) may read only key codes
+            // and drop Unicode-string events: Blender's number fields stayed empty.
+            if lock.withLock({ viewFrame != nil }) {
+                // Text Input Sources may only be read on the main thread (it traps elsewhere).
+                let ascii = await MainActor.run { Self.inputSourceIsASCIICapable() }
+                Self.typeKeystrokes(text, letters: ascii)
+            } else {
+                Self.typeText(text)
+            }
             return .success
 
         case .key(let keys):
@@ -492,6 +537,47 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
                               wheel1: Int32(clamping: -dy), wheel2: 0, wheel3: 0))
             return .success
 
+        case .clickAt(let x, let y, let button, let count):
+            let t = viewTarget(x, y, refuseControls: true)
+            if let error = t.error { return .failure(error) }
+            guard !VirtualMouse.userButtonDown else { return .failure("the user is holding the mouse button; not clicking") }
+            notifyPointer(.click(t.point))
+            let right = button == "right"
+            let n = min(max(count ?? 1, 1), 2)
+            if pointerMode == .virtual {
+                // The agent's own pointer only: the user's mouse is never borrowed for this.
+                guard let w = t.window, VirtualMouse.click(at: t.point, in: w, button: right ? .right : .left, count: n)
+                else { return .failure("the agent's pointer cannot click there") }
+                return .success
+            }
+            Self.realClick(at: t.point, right: right, count: n, restoreCursor: false)
+            return .success
+
+        case .moveTo(let x, let y):
+            let t = viewTarget(x, y, refuseControls: false)
+            if let error = t.error { return .failure(error) }
+            notifyPointer(.move(t.point))
+            if pointerMode == .virtual, let w = t.window, VirtualMouse.move(to: t.point, in: w) { return .success }
+            if pointerMode == .system { Self.moveMouse(to: t.point); return .success }
+            return .failure("cannot move the agent's pointer there")
+
+        case .drag(let x, let y, let x2, let y2):
+            let a = viewTarget(x, y, refuseControls: true)
+            if let error = a.error { return .failure(error) }
+            let b = viewTarget(x2, y2, refuseControls: false)
+            if let error = b.error { return .failure("drag end: \(error)") }
+            guard !VirtualMouse.userButtonDown else { return .failure("the user is holding the mouse button; not dragging") }
+            notifyPointer(.click(a.point))
+            if pointerMode == .virtual {
+                guard let w = a.window, VirtualMouse.drag(from: a.point, to: b.point, in: w)
+                else { return .failure("the agent's pointer cannot drag there") }
+                notifyPointer(.move(b.point))
+                return .success
+            }
+            Self.realDrag(from: a.point, to: b.point, restoreCursor: false)
+            notifyPointer(.move(b.point))
+            return .success
+
         case .openApp(let name):
             let (outcome, pid) = await Self.openApp(named: name)
             if let pid { lock.withLock { targetPid = pid } }
@@ -507,6 +593,50 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
 
     private func notifyPointer(_ e: PointerEvent) {
         onPointer?(e)
+    }
+
+    /// The screen point for window-image coordinates and the target app's window under it, or
+    /// why the agent may not point there: no current image, out of range, our own bar or another
+    /// app's window on top, or (`refuseControls`) a control the model can click by id, which
+    /// keeps every accessible button behind the label-based confirm gate.
+    private func viewTarget(_ x: Double, _ y: Double, refuseControls: Bool) -> (point: CGPoint, window: WindowHit?, error: String?) {
+        guard let frame = lock.withLock({ viewFrame }) else {
+            return (.zero, nil, "there is no view of this window to point into: use element ids")
+        }
+        guard let p = WindowView.point(x: x, y: y, in: frame) else {
+            return (.zero, nil, "x and y must be between 0 and 1000")
+        }
+        if Self.barCover(at: p) { return (p, nil, "that point is \(AgentActivity.coveredByBarReason)") }
+        guard let hit = VirtualMouse.topWindow(at: p) else { return (p, nil, "there is no window at that point") }
+        if let pid = lock.withLock({ targetPid }), hit.pid != pid {
+            return (p, nil, "another app's window is on top at that point")
+        }
+        if refuseControls, let refusal = controlRefusal(at: p) { return (p, nil, refusal) }
+        return (p, hit, nil)
+    }
+
+    /// If a control of the latest observation is at `p` (or is the parent of what is there), the
+    /// reason to click it by id instead.
+    private func controlRefusal(at p: CGPoint) -> String? {
+        let system = AXUIElementCreateSystemWide()
+        _ = AXUIElementSetMessagingTimeout(system, 0.5)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &hit) == .success, var el = hit else { return nil }
+        for _ in 0..<3 {
+            let role = Self.compactRole(Self.stringAttr(el, "AXRole") ?? "")
+            if WindowView.isPointable(role: role) {
+                let known: (String, String)? = lock.withLock {
+                    guard let id = idByElement[el], elementMap[id] != nil else { return nil }
+                    return (id, labelMap[id] ?? "")
+                }
+                if let (id, label) = known {
+                    return "\(id) (\(role) \"\(Self.truncate(label, 40))\") is at that point: click it by id"
+                }
+            }
+            guard let parent = Self.elementAttr(el, "AXParent") else { break }
+            el = parent
+        }
+        return nil
     }
 
     /// The frame of `pid`'s focused (else main) window in global Quartz coordinates (top-left
@@ -684,6 +814,39 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
     }
 
+    /// A real click (right button and double click too) at `p`; with `restoreCursor` the cursor
+    /// goes back to where the user had it.
+    static func realClick(at p: CGPoint, right: Bool, count: Int, restoreCursor: Bool) {
+        let saved = restoreCursor ? VirtualMouse.cursorLocation : nil
+        let src = CGEventSource(stateID: .hidSystemState)
+        let button: CGMouseButton = right ? .right : .left
+        let (down, up): (CGEventType, CGEventType) = right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
+        moveMouse(to: p)
+        for n in 1...max(1, count) {
+            for type in [down, up] {
+                let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: p, mouseButton: button)
+                ev?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
+                post(ev)
+                usleep(type == down ? 10_000 : 30_000)
+            }
+        }
+        if let saved, hypot(saved.x - p.x, saved.y - p.y) > 0.5 { moveMouse(to: saved) }
+    }
+
+    /// A real left-button drag from `a` to `b` in small steps.
+    static func realDrag(from a: CGPoint, to b: CGPoint, restoreCursor: Bool) {
+        let saved = restoreCursor ? VirtualMouse.cursorLocation : nil
+        let src = CGEventSource(stateID: .hidSystemState)
+        moveMouse(to: a)
+        post(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: a, mouseButton: .left))
+        for p in VirtualMouse.dragPath(from: a, to: b) {
+            usleep(12_000)
+            post(CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left))
+        }
+        post(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: b, mouseButton: .left))
+        if let saved { usleep(5_000); moveMouse(to: saved) }
+    }
+
     static func click(at p: CGPoint) {
         let src = CGEventSource(stateID: .hidSystemState)
         moveMouse(to: p)
@@ -710,6 +873,55 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             }
         }
         if !run.isEmpty { typeUnicode(run) }
+    }
+
+    /// Types `text` as real key presses (US key codes, shift where needed), for apps that ignore
+    /// Unicode-string events. Letters go as key presses only with `letters` (an ASCII input
+    /// source: with a Korean one they would come out as Hangul), else as Unicode; digits,
+    /// punctuation and space sit on the same keys in both, so they always go as key presses.
+    /// Characters with no US key (Hangul) are typed as Unicode.
+    static func typeKeystrokes(_ text: String, letters: Bool) {
+        for ch in text {
+            switch ch {
+            case "\n", "\r", "\r\n":
+                usleep(20_000)
+                pressKey(36, flags: [])
+            case "\t":
+                pressKey(48, flags: [])
+            default:
+                if let k = keystroke(for: ch), letters || !ch.isLetter {
+                    pressKey(k.code, flags: k.shift ? .maskShift : [])
+                    usleep(8_000)
+                } else {
+                    typeUnicode(String(ch))
+                }
+            }
+        }
+    }
+
+    /// The US-layout key (and whether shift is held) that types `ch`, or nil.
+    static func keystroke(for ch: Character) -> (code: CGKeyCode, shift: Bool)? {
+        if ch == " " { return (49, false) }
+        let s = String(ch)
+        if let code = keyCodes[s], s.count == 1 { return (code, false) }
+        if ch.isUppercase, ch.isASCII, let code = keyCodes[s.lowercased()] { return (code, true) }
+        if let base = shiftedSymbols[ch], let code = keyCodes[String(base)] { return (code, true) }
+        return nil
+    }
+
+    /// Shifted US symbols and the unshifted key they are on.
+    static let shiftedSymbols: [Character: Character] = [
+        "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+        "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/", "~": "`",
+    ]
+
+    /// Whether the current keyboard input source types ASCII letters (U.S., ABC), not Hangul.
+    /// Main thread only.
+    @MainActor
+    static func inputSourceIsASCIICapable() -> Bool {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsASCIICapable) else { return false }
+        return Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue() == kCFBooleanTrue
     }
 
     /// Types arbitrary Unicode (incl. Hangul) independent of the keyboard layout.
@@ -770,6 +982,11 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         "escape": 53, "esc": 53, "forwarddelete": 117, "home": 115, "end": 119,
         "pageup": 116, "pagedown": 121, "left": 123, "right": 124, "down": 125, "up": 126,
         "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+        "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+        // Keypad (Blender's views: numpad1 front, numpad3 side, numpad7 top, numpad5 ortho).
+        "numpad0": 82, "numpad1": 83, "numpad2": 84, "numpad3": 85, "numpad4": 86, "numpad5": 87,
+        "numpad6": 88, "numpad7": 89, "numpad8": 91, "numpad9": 92, "numpad.": 65, "numpad+": 69,
+        "numpad-": 78, "numpad*": 67, "numpad/": 75, "numpadenter": 76,
     ]
 
     // MARK: Apps

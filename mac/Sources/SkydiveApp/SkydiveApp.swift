@@ -127,8 +127,10 @@ final class HUDModel: ObservableObject {
     private let voice = VoiceInput()
     private var voiceReady = false
     /// The app the user was working in before the HUD came to the front; tasks act on it.
+    /// The bar follows it to another screen only while a command runs (and once when a command
+    /// starts, in `run`): following every app switch made the bar jump between monitors while idle.
     private var targetApp: NSRunningApplication? {
-        didSet { if targetApp != oldValue { refreshTargetScreen() } }
+        didSet { if targetApp != oldValue, acting { refreshTargetScreen() } }
     }
     private var speechEnd: Date?
     private var quitWhenDone = false
@@ -559,8 +561,11 @@ final class HUDModel: ObservableObject {
         // What "새 대화" compares against to decide whether the agent must restart.
         agentFingerprint = LocalSettings.agentFingerprint(environment: Self.appEnvironment)
         var config = LLMConfig.resolve(environment: Self.appEnvironment)
-        // Crops of changed regions only reach the model when screenshots are on.
-        if AppDefaults.store.bool(forKey: "SendScreenshot") { config.sendScreenshot = true }
+        // Images reach the model only with this on: crops of changed regions (Send screenshots)
+        // and the window image for apps whose UI tree is too sparse (Vision, on by default).
+        let vision = AppDefaults.store.object(forKey: "Vision") as? Bool ?? true
+        desktop.vision = vision
+        if vision || AppDefaults.store.bool(forKey: "SendScreenshot") { config.sendScreenshot = true }
         let keySource = config.apiKeySource ?? "none"
         let bridge = AgentBridge(executableURL: agent,
                                  environment: config.childEnvironment(),

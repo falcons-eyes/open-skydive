@@ -45,9 +45,9 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(a.irreversible, true)
         XCTAssertEqual(try object(try NDJSON.encoder().encode(a))["irreversible"] as? Bool, true)
 
-        let u = try NDJSON.decode(Action.self, from: #"{"action":"drag","from":"e1"}"#)
-        XCTAssertEqual(u.kind, .unknown(name: "drag"))
-        XCTAssertEqual(u.name, "drag")
+        let u = try NDJSON.decode(Action.self, from: #"{"action":"fly","from":"e1"}"#)
+        XCTAssertEqual(u.kind, .unknown(name: "fly"))
+        XCTAssertEqual(u.name, "fly")
     }
 
     // MARK: Host -> Core

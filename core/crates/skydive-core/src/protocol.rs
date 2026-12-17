@@ -58,6 +58,31 @@ pub enum ActionKind {
     OpenApp {
         name: String,
     },
+    /// Click a point of the attached window image (`<view>`): `x`, `y` from 0 to 1000 across its
+    /// width and height. For apps whose controls are not in the UI tree (3D, design, games).
+    ClickAt {
+        x: f64,
+        y: f64,
+        /// `"left"` (default) or `"right"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+        /// 1 (default) or 2 for a double click.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+    },
+    /// Move the agent's pointer to a point of the window image without clicking (many apps act
+    /// on the area under the pointer, e.g. Blender's shortcuts).
+    MoveTo {
+        x: f64,
+        y: f64,
+    },
+    /// Press at (`x`,`y`), move to (`x2`,`y2`) and release, in window-image coordinates.
+    Drag {
+        x: f64,
+        y: f64,
+        x2: f64,
+        y2: f64,
+    },
     Wait {
         #[serde(default)]
         ms: u64,
@@ -123,6 +148,10 @@ pub enum HostMsg {
         /// How long the host waited for the screen to settle before reading it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settled_ms: Option<u64>,
+        /// An image of the whole target window (`rect` is its frame in points), attached when its
+        /// UI tree is too sparse to act on. `click_at`/`move_to`/`drag` point into this image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<Crop>,
     },
     ActionResult {
         id: String,
@@ -291,6 +320,27 @@ mod tests {
             }
         );
         assert!(serde_json::from_str::<Action>(r#"{"action":"fly"}"#).is_err());
+
+        let a: Action =
+            serde_json::from_str(r#"{"action":"click_at","x":512,"y":300.5}"#).unwrap();
+        assert_eq!(
+            a.kind,
+            ActionKind::ClickAt { x: 512.0, y: 300.5, button: None, count: None }
+        );
+        assert_eq!(a.to_json(), r#"{"action":"click_at","x":512.0,"y":300.5}"#);
+        let a: Action = serde_json::from_str(
+            r#"{"action":"click_at","x":1,"y":2,"button":"right","count":2}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            a.kind,
+            ActionKind::ClickAt { x: 1.0, y: 2.0, button: Some("right".into()), count: Some(2) }
+        );
+        let a: Action = serde_json::from_str(r#"{"action":"move_to","x":10,"y":20}"#).unwrap();
+        assert_eq!(a.kind, ActionKind::MoveTo { x: 10.0, y: 20.0 });
+        let a: Action =
+            serde_json::from_str(r#"{"action":"drag","x":1,"y":2,"x2":3,"y2":4}"#).unwrap();
+        assert_eq!(a.kind, ActionKind::Drag { x: 1.0, y: 2.0, x2: 3.0, y2: 4.0 });
     }
 
     #[test]
@@ -356,6 +406,12 @@ mod tests {
         assert_eq!(regions.unwrap()[0], [0.0, 0.0, 10.0, 10.0]);
         assert_eq!(crops.unwrap()[0].jpeg_b64, "x");
         assert_eq!(settled_ms, Some(250));
+        let m: HostMsg = serde_json::from_str(
+            r#"{"type":"observation","seq":5,"app":"Blender","ui":[],"window":{"rect":[0,25,1800,1100],"jpeg_b64":"w"}}"#,
+        )
+        .unwrap();
+        let HostMsg::Observation { window, .. } = m else { panic!() };
+        assert_eq!(window.unwrap().rect, [0.0, 25.0, 1800.0, 1100.0]);
         let m: HostMsg =
             serde_json::from_str(r#"{"type":"user_activity","kind":"mouse"}"#).unwrap();
         assert_eq!(m, HostMsg::UserActivity { kind: "mouse".into() });

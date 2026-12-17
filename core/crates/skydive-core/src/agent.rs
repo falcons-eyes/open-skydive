@@ -622,7 +622,12 @@ pub fn changes_screen(a: &Action, ui: &[Element]) -> bool {
                     | "axtextarea"
             )
         }
-        ActionKind::OpenApp { .. } | ActionKind::Scroll { .. } => true,
+        // A point in a window image: nothing says what is there, so assume the screen changes.
+        ActionKind::OpenApp { .. }
+        | ActionKind::Scroll { .. }
+        | ActionKind::ClickAt { .. }
+        | ActionKind::Drag { .. } => true,
+        ActionKind::MoveTo { .. } => false,
         ActionKind::Key { keys } => {
             let k = keys.to_lowercase();
             k.contains("enter")

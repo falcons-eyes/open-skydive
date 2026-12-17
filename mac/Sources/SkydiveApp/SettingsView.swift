@@ -31,6 +31,7 @@ struct SettingsView: View {
     @AppStorage("KeychainAccount", store: AppDefaults.store) private var keychainAccount = ""
 
     @AppStorage("SendScreenshot", store: AppDefaults.store) private var sendScreenshot = false
+    @AppStorage("Vision", store: AppDefaults.store) private var vision = true
     @AppStorage("UseSystemCursor", store: AppDefaults.store) private var useSystemCursor = false
 
     var body: some View {
@@ -64,6 +65,7 @@ struct SettingsView: View {
 
             Section {
                 toggle("Send screenshots", $sendScreenshot, env: "SKYDIVE_SEND_SCREENSHOT")
+                Toggle("화면을 보고 조작 (Blender처럼 읽을 수 없는 앱)", isOn: $vision)
                 toggle("Use system cursor", $useSystemCursor, env: "SKYDIVE_SYSTEM_CURSOR")
             } footer: {
                 Text("앱을 다시 열면 적용돼요").font(.footnote).foregroundStyle(.secondary)

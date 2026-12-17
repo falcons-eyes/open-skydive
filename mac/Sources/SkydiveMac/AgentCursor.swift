@@ -26,7 +26,7 @@ public final class AgentCursor {
         let strong: Bool
         switch event {
         case .click(let q): p = q; strong = true
-        case .scroll(let q): p = q; strong = false
+        case .scroll(let q), .move(let q): p = q; strong = false
         }
         let panel = self.panel ?? makePanel()
         let origin = Self.windowOrigin(forTip: p)

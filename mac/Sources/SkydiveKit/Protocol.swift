@@ -59,13 +59,18 @@ public struct Observation: Equatable, Sendable {
     public var crops: [Crop]?
     /// v0.3: how long the host waited for the screen to settle (only for `settle: true` requests).
     public var settledMs: UInt64?
+    /// An image of the whole target window (`rect` = its frame in points), attached when the UI
+    /// tree is too sparse to act on. `click_at`, `move_to` and `drag` point into it.
+    public var window: Crop?
 
     public init(seq: UInt64 = 0, app: String, ui: [Element],
                 screenshotPngB64: String? = nil, note: String? = nil,
-                regions: [[Double]]? = nil, crops: [Crop]? = nil, settledMs: UInt64? = nil) {
+                regions: [[Double]]? = nil, crops: [Crop]? = nil, settledMs: UInt64? = nil,
+                window: Crop? = nil) {
         self.seq = seq; self.app = app; self.ui = ui
         self.screenshotPngB64 = screenshotPngB64; self.note = note
         self.regions = regions; self.crops = crops; self.settledMs = settledMs
+        self.window = window
     }
 }
 
@@ -78,6 +83,13 @@ public struct Action: Codable, Equatable, Sendable {
         case key(keys: String)
         case scroll(target: String?, dy: Int)
         case openApp(name: String)
+        /// A point of the latest window image, `x`/`y` from 0 to 1000 across its width and height.
+        /// `button` "left" (nil) or "right"; `count` 1 (nil) or 2.
+        case clickAt(x: Double, y: Double, button: String?, count: Int?)
+        /// Hover a point of the latest window image.
+        case moveTo(x: Double, y: Double)
+        /// Press at (`x`,`y`), move to (`x2`,`y2`), release; window-image coordinates.
+        case drag(x: Double, y: Double, x2: Double, y2: Double)
         case wait(ms: Int)
         case done(summary: String)
         case ask(question: String)
@@ -109,6 +121,9 @@ public struct Action: Codable, Equatable, Sendable {
         case .key: return "key"
         case .scroll: return "scroll"
         case .openApp: return "open_app"
+        case .clickAt: return "click_at"
+        case .moveTo: return "move_to"
+        case .drag: return "drag"
         case .wait: return "wait"
         case .done: return "done"
         case .ask: return "ask"
@@ -124,6 +139,7 @@ public struct Action: Codable, Equatable, Sendable {
             if let i = try? c.decode(Int.self, forKey: Key(k)) { return i }
             return Int(try c.decode(Double.self, forKey: Key(k)))
         }
+        func num(_ k: String) throws -> Double { try c.decode(Double.self, forKey: Key(k)) }
         switch name {
         case "click": kind = .click(target: try str("target"))
         case "type": kind = .typeText(text: try str("text"))
@@ -132,6 +148,12 @@ public struct Action: Codable, Equatable, Sendable {
             kind = .scroll(target: try c.decodeIfPresent(String.self, forKey: Key("target")),
                            dy: (try? int("dy")) ?? 0)
         case "open_app": kind = .openApp(name: try str("name"))
+        case "click_at":
+            kind = .clickAt(x: try num("x"), y: try num("y"),
+                            button: try c.decodeIfPresent(String.self, forKey: Key("button")),
+                            count: try? int("count"))
+        case "move_to": kind = .moveTo(x: try num("x"), y: try num("y"))
+        case "drag": kind = .drag(x: try num("x"), y: try num("y"), x2: try num("x2"), y2: try num("y2"))
         case "wait": kind = .wait(ms: (try? int("ms")) ?? 0)
         case "done": kind = .done(summary: (try? str("summary")) ?? "")
         case "ask": kind = .ask(question: (try? str("question")) ?? "")
@@ -151,6 +173,14 @@ public struct Action: Codable, Equatable, Sendable {
             try c.encodeIfPresent(t, forKey: Key("target"))
             try c.encode(dy, forKey: Key("dy"))
         case .openApp(let n): try c.encode(n, forKey: Key("name"))
+        case .clickAt(let x, let y, let button, let count):
+            try c.encode(x, forKey: Key("x")); try c.encode(y, forKey: Key("y"))
+            try c.encodeIfPresent(button, forKey: Key("button")); try c.encodeIfPresent(count, forKey: Key("count"))
+        case .moveTo(let x, let y):
+            try c.encode(x, forKey: Key("x")); try c.encode(y, forKey: Key("y"))
+        case .drag(let x, let y, let x2, let y2):
+            try c.encode(x, forKey: Key("x")); try c.encode(y, forKey: Key("y"))
+            try c.encode(x2, forKey: Key("x2")); try c.encode(y2, forKey: Key("y2"))
         case .wait(let ms): try c.encode(ms, forKey: Key("ms"))
         case .done(let s): try c.encode(s, forKey: Key("summary"))
         case .ask(let q): try c.encode(q, forKey: Key("question"))
@@ -168,6 +198,10 @@ public struct Action: Codable, Equatable, Sendable {
         case .key(let k): s = "key \(k)"
         case .scroll(let t, let dy): s = "scroll \(t ?? "-") dy=\(dy)"
         case .openApp(let n): s = "open_app \(n)"
+        case .clickAt(let x, let y, let b, let n):
+            s = "click_at (\(Int(x)),\(Int(y)))" + (b.map { " \($0)" } ?? "") + ((n ?? 1) > 1 ? " ×\(n!)" : "")
+        case .moveTo(let x, let y): s = "move_to (\(Int(x)),\(Int(y)))"
+        case .drag(let x, let y, let x2, let y2): s = "drag (\(Int(x)),\(Int(y)))→(\(Int(x2)),\(Int(y2)))"
         case .wait(let ms): s = "wait \(ms)ms"
         case .done(let sm): s = "done: \(sm)"
         case .ask(let q): s = "ask: \(q)"
@@ -231,6 +265,7 @@ public enum HostMessage: Codable, Equatable, Sendable {
             try c.encodeIfPresent(o.regions, forKey: Key("regions"))
             try c.encodeIfPresent(o.crops, forKey: Key("crops"))
             try c.encodeIfPresent(o.settledMs, forKey: Key("settled_ms"))
+            try c.encodeIfPresent(o.window, forKey: Key("window"))
         case .actionResult(let r):
             try c.encode(r.id, forKey: Key("id"))
             try c.encode(r.ok, forKey: Key("ok"))
@@ -261,7 +296,8 @@ public enum HostMessage: Codable, Equatable, Sendable {
                 note: try c.decodeIfPresent(String.self, forKey: Key("note")),
                 regions: try c.decodeIfPresent([[Double]].self, forKey: Key("regions")),
                 crops: try c.decodeIfPresent([Crop].self, forKey: Key("crops")),
-                settledMs: try c.decodeIfPresent(UInt64.self, forKey: Key("settled_ms"))))
+                settledMs: try c.decodeIfPresent(UInt64.self, forKey: Key("settled_ms")),
+                window: try c.decodeIfPresent(Crop.self, forKey: Key("window"))))
         case "action_result":
             self = .actionResult(ActionResult(
                 id: try c.decode(String.self, forKey: Key("id")),

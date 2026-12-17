@@ -380,6 +380,10 @@ public struct AgentActivity: Equatable, Sendable {
         case .key(let keys): return "키 \(keys)"
         case .scroll: return "스크롤"
         case .openApp(let name): return "‹\(clip(name, 40))› 여는 중"
+        case .clickAt(_, _, let button, let count):
+            return button == "right" ? "화면 지점 오른쪽 클릭" : (count ?? 1) > 1 ? "화면 지점 두 번 클릭" : "화면 지점 클릭"
+        case .moveTo: return "포인터 이동"
+        case .drag: return "끌어서 이동"
         case .wait: return "기다리는 중"
         case .done: return "마무리"
         case .ask: return "질문"

@@ -230,6 +230,9 @@ impl SimDesktop {
                 Some(other) => Err(format!("unknown target {other}")),
             },
             ActionKind::OpenApp { .. } => unreachable!("handled above"),
+            ActionKind::ClickAt { .. } | ActionKind::MoveTo { .. } | ActionKind::Drag { .. } => {
+                Err("the simulator shows no window image to point at".into())
+            }
             ActionKind::Wait { .. } | ActionKind::Done { .. } | ActionKind::Ask { .. } => Ok(()),
         }
     }
@@ -314,6 +317,7 @@ impl Io for SimIo {
                     regions: None,
                     crops: None,
                     settled_ms: None,
+                    window: None,
                 })
             }
             CoreMsg::State { state } => {

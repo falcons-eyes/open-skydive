@@ -132,7 +132,12 @@ pub fn check(action: &Action, ui: &[Element]) -> Option<String> {
         }
         ActionKind::Key { keys } => {
             let k = normalise_keys(keys);
-            if SAFE_KEYS.contains(&k.as_str()) || (!k.contains('+') && k.chars().count() == 1) {
+            // A single character, with or without shift, is just typing (Blender's g, x, shift+a).
+            let single = |c: &str| c.chars().count() == 1;
+            let shifted = k.strip_prefix("shift+").is_some_and(single);
+            // Keypad keys alone only enter digits or change a 3D view (Blender's numpad1/3/7).
+            let keypad = k.starts_with("numpad") && !k.contains('+') || k == "numpad+";
+            if SAFE_KEYS.contains(&k.as_str()) || (!k.contains('+') && single(&k)) || shifted || keypad {
                 None
             } else {
                 Some(format!("key combo {} may do something irreversible", short(keys)))
@@ -190,6 +195,16 @@ mod tests {
         assert!(check(&key("return"), &ui).is_none());
         assert!(check(&key("cmd+s"), &ui).is_none());
         assert!(check(&key("a"), &ui).is_none());
+        assert!(check(&key("shift+a"), &ui).is_none());
+        assert!(check(&key("numpad7"), &ui).is_none());
+        assert!(check(&key("numpad+"), &ui).is_none());
+        assert!(check(&key("cmd+numpad1"), &ui).is_some());
+        assert!(check(&key("shift+cmd+a"), &ui).is_some());
+        let at = Action::new(ActionKind::ClickAt { x: 1.0, y: 2.0, button: None, count: None });
+        assert!(check(&at, &ui).is_none(), "the host refuses points on accessible controls");
+        let mut at = at;
+        at.irreversible = true;
+        assert!(check(&at, &ui).is_some());
         for k in ["cmd+q", "cmd+return", "option+cmd+delete", "cmd+delete", "ctrl+cmd+q", "cmd+shift+3"] {
             assert!(check(&key(k), &ui).is_some(), "{k}");
         }

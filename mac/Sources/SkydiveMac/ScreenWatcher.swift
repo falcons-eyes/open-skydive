@@ -31,6 +31,8 @@ public final class ScreenWatcher: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private var lastImage: CGImage?
     /// The captured display in global points (top-left origin), and points per captured pixel.
     private var displayBounds = CGRect.zero
+    /// The display being watched.
+    private var watchedDisplay: CGDirectDisplayID?
     private var pointsPerPixel = 1.0
     private var lastError: String?
 
@@ -58,15 +60,15 @@ public final class ScreenWatcher: NSObject, SCStreamOutput, SCStreamDelegate, @u
     /// Why the last `start` failed or the stream stopped, if it did.
     public var error: String? { lock.withLock { lastError } }
 
-    /// Starts watching the main display. Returns false (and stays stopped) without Screen
-    /// Recording permission or when capture cannot start.
+    /// Starts watching `displayID` (default: the main display). Returns false (and stays stopped)
+    /// without Screen Recording permission or when capture cannot start.
     ///
     /// `probe`: try ScreenCaptureKit even when `CGPreflightScreenCaptureAccess` says no. On recent
     /// macOS the preflight can stay false after the user allowed the app, and the capture call
     /// itself is the real test. Only from an explicit user action: without permission the system
     /// may show its prompt.
     @discardableResult
-    public func start(probe: Bool = false) async -> Bool {
+    public func start(probe: Bool = false, displayID: CGDirectDisplayID? = nil) async -> Bool {
         if isRunning { return true }
         guard probe || Self.hasPermission else {
             lock.withLock { lastError = "Screen Recording not allowed" }
@@ -74,8 +76,8 @@ public final class ScreenWatcher: NSObject, SCStreamOutput, SCStreamDelegate, @u
         }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let mainID = CGMainDisplayID()
-            guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
+            let wantedID = displayID ?? CGMainDisplayID()
+            guard let display = content.displays.first(where: { $0.displayID == wantedID }) ?? content.displays.first else {
                 lock.withLock { lastError = "no display" }
                 return false
             }
@@ -103,6 +105,7 @@ public final class ScreenWatcher: NSObject, SCStreamOutput, SCStreamDelegate, @u
             lock.withLock {
                 self.stream = stream
                 displayBounds = bounds
+                watchedDisplay = display.displayID
                 pointsPerPixel = Double(bounds.width) / Double(width)
                 lastImage = nil
             }
@@ -113,6 +116,19 @@ public final class ScreenWatcher: NSObject, SCStreamOutput, SCStreamDelegate, @u
             lock.withLock { stream = nil; running = false; lastError = "\(error)" }
             return false
         }
+    }
+
+    /// The display being watched, while running.
+    public var displayID: CGDirectDisplayID? { lock.withLock { running ? watchedDisplay : nil } }
+
+    /// Watches the display holding most of `frame` (global points, top-left origin) instead, if
+    /// that is another display: with several monitors the target app may be on any of them, and
+    /// settling and changed regions must come from the one it is on. No-op while stopped.
+    public func follow(frame: CGRect) async {
+        guard isRunning, let part = WindowView.displayPart(of: frame), part.id != displayID else { return }
+        stop()
+        // The stream was running, so the permission is there even if the preflight says no.
+        _ = await start(probe: true, displayID: part.id)
     }
 
     public func stop() {
@@ -175,7 +191,8 @@ public final class ScreenWatcher: NSObject, SCStreamOutput, SCStreamDelegate, @u
     // MARK: Frames
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sampleBuffer.isValid,
+        // Frames still queued from a stream that `follow` replaced belong to another display.
+        guard type == .screen, sampleBuffer.isValid, lock.withLock({ self.stream === stream }),
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
               let rawStatus = attachments.first?[.status] as? Int,

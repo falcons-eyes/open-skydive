@@ -17,6 +17,8 @@ public struct WindowHit: Equatable, Sendable {
 public enum PointerEvent: Sendable, Equatable {
     case click(CGPoint)
     case scroll(CGPoint)
+    /// The pointer moved there without clicking (hover, the end of a drag).
+    case move(CGPoint)
 }
 
 /// How clicks and scrolls are delivered.
@@ -78,20 +80,63 @@ enum VirtualMouse {
         ev.postToPid(window.pid)
     }
 
-    /// A left click delivered to `window`'s process only. The cursor does not move.
+    /// A click delivered to `window`'s process only (left or right button, `count` 2 for a
+    /// double click). The cursor does not move.
     @discardableResult
-    static func click(at p: CGPoint, in window: WindowHit) -> Bool {
+    static func click(at p: CGPoint, in window: WindowHit, button: CGMouseButton = .left, count: Int = 1) -> Bool {
         guard available else { return false }
         // A private source: the user's held modifier keys or buttons do not leak into the click.
         let src = CGEventSource(stateID: .privateState)
-        for type in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
-            guard let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: p, mouseButton: .left) else { return false }
+        let (down, up): (CGEventType, CGEventType) = button == .right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
+        var events: [(CGEventType, Int)] = [(.mouseMoved, 0)]
+        for n in 1...max(1, count) { events += [(down, n), (up, n)] }
+        for (type, n) in events {
+            guard let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: p, mouseButton: button) else { return false }
             ev.flags = []
-            if type != .mouseMoved { ev.setIntegerValueField(.mouseEventClickState, value: 1) }
+            if type != .mouseMoved { ev.setIntegerValueField(.mouseEventClickState, value: Int64(n)) }
             postToWindow(ev, at: p, in: window)
-            usleep(type == .leftMouseDown ? 10_000 : 5_000)
+            usleep(type == down ? 10_000 : 5_000)
         }
         return true
+    }
+
+    /// The agent's pointer moves to `p` in `window` (a hover), without moving the cursor.
+    @discardableResult
+    static func move(to p: CGPoint, in window: WindowHit) -> Bool {
+        guard available,
+              let ev = CGEvent(mouseEventSource: CGEventSource(stateID: .privateState), mouseType: .mouseMoved,
+                               mouseCursorPosition: p, mouseButton: .left) else { return false }
+        ev.flags = []
+        postToWindow(ev, at: p, in: window)
+        return true
+    }
+
+    /// Press at `a`, move to `b` in small steps, release, all in `window`'s process.
+    @discardableResult
+    static func drag(from a: CGPoint, to b: CGPoint, in window: WindowHit) -> Bool {
+        guard available else { return false }
+        let src = CGEventSource(stateID: .privateState)
+        var events: [(CGEventType, CGPoint)] = [(.mouseMoved, a), (.leftMouseDown, a)]
+        events += dragPath(from: a, to: b).map { (.leftMouseDragged, $0) }
+        events.append((.leftMouseUp, b))
+        for (type, p) in events {
+            guard let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: p, mouseButton: .left) else { return false }
+            ev.flags = []
+            if type == .leftMouseDown || type == .leftMouseUp { ev.setIntegerValueField(.mouseEventClickState, value: 1) }
+            postToWindow(ev, at: p, in: window)
+            usleep(12_000)
+        }
+        return true
+    }
+
+    /// Intermediate points of a drag from `a` to `b`, ending at `b`: about one per 20 points,
+    /// at least 4 and at most 30, so apps see a real movement.
+    static func dragPath(from a: CGPoint, to b: CGPoint) -> [CGPoint] {
+        let steps = min(30, max(4, Int(hypot(b.x - a.x, b.y - a.y) / 20)))
+        return (1...steps).map { i in
+            let t = CGFloat(i) / CGFloat(steps)
+            return CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+        }
     }
 
     /// Wheel scroll at `p` in `window`, without moving the cursor. Positive `dy` scrolls content
