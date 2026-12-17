@@ -30,6 +30,19 @@ public enum LocalSettings {
          value(env: "SKYDIVE_KEYCHAIN_ACCOUNT", key: "KeychainAccount", environment: environment) ?? "llm-api-key")
     }
 
+    /// Identifies the agent-process settings. The agent is restarted for a new conversation only when
+    /// this changes. The API key is deliberately excluded: it is a secret, read from the Keychain.
+    public static func agentFingerprint(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        let pairs: [(env: String, key: String)] = [
+            ("SKYDIVE_LLM_BASE_URL", "LLMBaseURL"), ("SKYDIVE_LLM_MODEL", "LLMModel"),
+            ("SKYDIVE_LLM_API", "LLMAPI"), ("SKYDIVE_REASONING_EFFORT", "ReasoningEffort"),
+            ("SKYDIVE_SSH_HOST", "SSHHost"), ("SKYDIVE_SSH_FORWARD", "SSHForward"),
+            ("SKYDIVE_KEYCHAIN_SERVICE", "KeychainService"), ("SKYDIVE_KEYCHAIN_ACCOUNT", "KeychainAccount"),
+        ]
+        return pairs.map { value(env: $0.env, key: $0.key, environment: environment) ?? "" }
+            .joined(separator: "\u{1F}")
+    }
+
     /// Optional SSH tunnel to the LLM server: (ssh host alias, `-L` forward spec, local port).
     /// Nil unless both are set and valid. The host must be a plain alias or user@host (no ssh
     /// options), and the forward must bind on loopback.

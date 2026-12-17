@@ -235,6 +235,22 @@ final class LocalSettingsTests: XCTestCase {
         XCTAssertEqual(d.account, "acc")
     }
 
+    func testAgentFingerprintChangesWithSettings() {
+        // Every setting is set explicitly so the result never depends on the machine's defaults domain.
+        let base = ["SKYDIVE_LLM_BASE_URL": "http://127.0.0.1:8000/v1", "SKYDIVE_LLM_MODEL": "model-a",
+                    "SKYDIVE_LLM_API": "openai", "SKYDIVE_REASONING_EFFORT": "low",
+                    "SKYDIVE_SSH_HOST": "gpu", "SKYDIVE_SSH_FORWARD": "127.0.0.1:31000:10.0.0.2:8000",
+                    "SKYDIVE_KEYCHAIN_SERVICE": "svc", "SKYDIVE_KEYCHAIN_ACCOUNT": "acc",
+                    "SKYDIVE_LLM_API_KEY": "sk-secret-do-not-fingerprint"]
+        var other = base
+        other["SKYDIVE_LLM_MODEL"] = "model-b"
+
+        let a = LocalSettings.agentFingerprint(environment: base)
+        XCTAssertEqual(a, LocalSettings.agentFingerprint(environment: base))
+        XCTAssertNotEqual(a, LocalSettings.agentFingerprint(environment: other))
+        XCTAssertFalse(a.contains("sk-secret-do-not-fingerprint"), "the API key must never be part of the fingerprint")
+    }
+
     func testChildEnvironmentIsAllowlisted() {
         let parent = ["PATH": "/bin", "HOME": "/h", "DYLD_INSERT_LIBRARIES": "/x.dylib",
                       "SKYDIVE_LLM_BASE_URL": "http://evil", "AWS_SECRET_ACCESS_KEY": "s"]
