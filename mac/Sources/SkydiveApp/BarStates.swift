@@ -291,16 +291,20 @@ private struct BarStatusAction: ViewModifier {
     }
 }
 
-/// One status line that crossfades when its text changes.
+/// One status line that crossfades in place when its text changes: old and new text overlap in
+/// their own ZStack, so the parent stack never lays out both. No animation with Reduce Motion.
 struct BarLine: View {
     let text: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Text(text).font(.barTitle).lineLimit(1)
-            .id(text)
-            .transition(.opacity)
-            .animation(.easeInOut(duration: 0.2), value: text)
-            .help(text)
+        ZStack(alignment: .leading) {
+            Text(text).font(.barTitle).lineLimit(1)
+                .id(text)
+                .transition(.opacity)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: text)
+        .help(text)
     }
 }
 
