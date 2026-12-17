@@ -5,13 +5,13 @@
 // timeline, so follow-ups ("그다음 mac 폴더 열어줘") work and a new command while the agent acts
 // simply re-plans (that is the interrupt).
 //
-// Voice: click the mic button or press ⌥Space anywhere and speak (Korean by default). The first
+// Voice: click the idle bar or press ⌥Space anywhere and speak (Korean by default). The first
 // partial transcript is sent at once as `utterance{final:false}` so the core can prefill the
 // screen while you are still talking; the full transcript follows as `final:true` when you stop
 // (~1.2 s of silence). Typed commands are sent as `final:true`.
 //
 // Taking back control: Stop, or simply moving the mouse / typing in another app while the agent
-// acts, sends `user_activity`; the agent pauses but keeps its context. "New conversation" sends
+// acts, sends `user_activity`; the agent pauses but keeps its context. "새 대화" sends
 // `reset`. Quitting shuts the agent down.
 //
 // Screen watching (optional, needs Screen Recording): a 4 fps capture of the main display gives
@@ -19,7 +19,9 @@
 //
 // The floating bar (FloatingBar.swift, BarView.swift) shows the session as `AgentActivity` and is
 // where irreversible actions are confirmed (`ConfirmGate`). `HUDModel` owns it and drives it from
-// the live session's events; the developer window (`HUDView`) still shows the log.
+// the live session's events. The app runs as an accessory (no Dock icon): its controls live in a
+// menu bar item (MenuBar.swift), the log in the "활동 로그" window (ActivityLogView.swift) and the
+// defaults keys in the Settings window (SettingsView.swift).
 //
 // Launch arguments (for testing the bundled app with `open -a ... --args ...`):
 //   --task TEXT        run this task right away
@@ -36,14 +38,23 @@ import SkydiveMac
 
 @MainActor
 final class HUDModel: ObservableObject {
-    @Published var task = ""
-    @Published var log: [String] = []
+    /// The last 500 log lines (the log file keeps everything).
+    @Published private(set) var log: [String] = []
+    /// Lines dropped from the front of `log` so far, so a line's id (`logDropped` + index) never
+    /// changes and the activity log can scroll to the newest one.
+    private(set) var logDropped = 0
     /// The core's live state: idle · acting · paused.
     @Published var liveState = "idle"
     @Published var listening = false
     @Published var heard = ""
+    /// One line for the log file: permissions, LLM endpoint, key source, tunnel, screen, speech.
     @Published var status = ""
+    /// The same status split for the menu: Accessibility, Screen Recording, LLM, tunnel.
+    @Published private(set) var statusLines: [String] = []
     @Published var screenWatching = false
+    /// The user asked for the activity log window in this run (`ActivityLogView` closes a window
+    /// SwiftUI opened on its own at launch).
+    var logWindowWanted = false
 
     // Floating bar
     /// What the bar shows. Every change re-places the bar and (re)arms the fade back to idle.
@@ -56,9 +67,17 @@ final class HUDModel: ObservableObject {
     @Published var expanded = false {
         didSet { if expanded != oldValue { updateBar() } }
     }
-    /// The user hid the bar. ⌥Space and a confirm request show it again.
+    /// The user hid the bar (menu "바 숨기기"). ⌥Space shows it again; a confirm request shows the
+    /// bar while it is open but leaves this choice alone.
     @Published var barHidden = false {
-        didSet { if barHidden != oldValue { updateBar() } }
+        didSet {
+            guard barHidden != oldValue else { return }
+            if barHidden, expanded {
+                bar?.endEditing()
+                expanded = false
+            }
+            updateBar()
+        }
     }
     /// Text in the expanded bar's field.
     @Published var typed = ""
@@ -68,10 +87,11 @@ final class HUDModel: ObservableObject {
     private var bridge: AgentBridge?
     private var live: LiveSession?
     /// One desktop for the app's lifetime, so element ids stay stable across agent restarts too.
-    /// The app trusts only its own defaults, not its environment (see `AgentLocator`).
-    private static let appEnvironment: [String: String] = [:]
-    private let desktop = AXDesktop(screenshots: UserDefaults.standard.bool(forKey: "SendScreenshot"),
-                                    pointerMode: UserDefaults.standard.bool(forKey: "UseSystemCursor") ? .system : .virtual)
+    /// The app trusts only its own defaults, not its environment (see `AgentLocator`). The
+    /// Settings window marks a field as overridden only for a variable set here.
+    static let appEnvironment: [String: String] = [:]
+    private let desktop = AXDesktop(screenshots: AppDefaults.store.bool(forKey: "SendScreenshot"),
+                                    pointerMode: AppDefaults.store.bool(forKey: "UseSystemCursor") ? .system : .virtual)
     /// Where the agent clicks and scrolls, drawn apart from the user's own pointer.
     private let agentCursor = AgentCursor()
     private var watcher: ScreenWatcher?
@@ -92,6 +112,11 @@ final class HUDModel: ObservableObject {
     /// The target app's focused window (global Quartz coordinates), read off the main actor.
     private var targetWindowFrame: CGRect?
     private var targetFrameRequest = 0
+    /// The bar settings `updateBar` last applied, so a defaults change re-places the bar only when
+    /// one of them changed.
+    private var appliedPlacement: BarPlacement?
+    private var appliedShowWhenIdle: Bool?
+    private var launched = false
     /// The agent settings the running agent was started with (`LocalSettings.agentFingerprint`).
     private var agentFingerprint: String?
     /// Speech end of the current command, for the "end of speech -> first action" measurement.
@@ -127,12 +152,33 @@ final class HUDModel: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.shutdownAgent() }
         }
+        // The Settings window writes the defaults: the bar settings apply at once.
+        NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.defaultsChanged() }
+        }
+        // The menu bar item's menu is opening: show current permissions and tunnel state.
+        NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshStatus() }
+        }
     }
 
     func append(_ line: String) {
         log.append(line)
-        if log.count > 500 { log.removeFirst(log.count - 500) }
+        if log.count > 500 {
+            logDropped += log.count - 500
+            log.removeFirst(log.count - 500)
+        }
         Self.writeLog(line)
+    }
+
+    /// Clears the log shown in the activity log window (the log file keeps it).
+    private func clearLog() {
+        logDropped += log.count
+        log.removeAll()
     }
 
     nonisolated func post(_ line: String) {
@@ -180,15 +226,22 @@ final class HUDModel: ObservableObject {
 
     // MARK: Startup
 
-    func onLaunch() {
+    /// Creates the floating bar (once), bound to this model.
+    func prepareBar() {
         guard bar == nil else { return }
-        append("open-skydive \(Bundle.main.bundleIdentifier ?? "(no bundle)") — live mode")
         let bar = FloatingBarController(rootView: BarRoot(model: self))
         bar.onLostKey = { [weak self] in self?.barLostKey() }
         bar.onFrameChange = { [weak self] in self?.barFrameChanged() }
         self.bar = bar
         refreshTargetScreen()
         updateBar()
+    }
+
+    func onLaunch() {
+        guard !launched else { return }
+        launched = true
+        append("open-skydive \(Bundle.main.bundleIdentifier ?? "(no bundle)") — live mode")
+        prepareBar()
         refreshStatus(promptAX: true)
         append(status)
         if !AXDesktop.isTrusted() { activity.fail(Self.accessibilityMissing, fix: .accessibility) }
@@ -207,8 +260,12 @@ final class HUDModel: ObservableObject {
         if let path = arg("--voice-file") {
             Task { await self.runVoiceFile(path) }
         } else if let t = arg("--task") {
-            task = t
-            if confirmLaunchTask(t) { run() } else { append("launch task not confirmed; press Run to start it") }
+            if confirmLaunchTask(t) {
+                run(t)
+            } else {
+                typed = t
+                append("launch task not confirmed; it waits in the bar's text field")
+            }
         }
     }
 
@@ -220,6 +277,11 @@ final class HUDModel: ObservableObject {
         let tunnel = LLMTunnel.configured(environment: Self.appEnvironment).map { LLMTunnel.isNeeded(environment: Self.appEnvironment) ? (LLMTunnel.isUp(port: $0.localPort) ? "up" : "down") : "n/a" } ?? "n/a"
         let screen = screenWatching ? "watching" : (ScreenWatcher.hasPermission ? "off" : "not allowed?")
         status = "Accessibility: \(ax ? "ok" : "NOT allowed")  ·  LLM: \(endpoint)  ·  API key: \(key)  ·  tunnel: \(tunnel)  ·  screen: \(screen)  ·  speech: \(voice.supportsOnDevice ? "on-device" : "server") ko-KR"
+        let lines = ["Accessibility: \(ax ? "ok" : "NOT allowed")",
+                     "Screen Recording: \(screen)",
+                     "LLM: \(endpoint)  ·  API key: \(key)",
+                     "Tunnel: \(tunnel)"]
+        if lines != statusLines { statusLines = lines }
     }
 
     // MARK: Perception
@@ -364,9 +426,8 @@ final class HUDModel: ObservableObject {
 
     private func handleSpoken(_ text: String, speechEnd: Date) {
         heard = text
-        task = text
         self.speechEnd = speechEnd
-        run()
+        run(text)
     }
 
     func runVoiceFile(_ path: String) async {
@@ -376,8 +437,8 @@ final class HUDModel: ObservableObject {
             let text = try await voice.transcribe(file: URL(fileURLWithPath: path))
             append("heard (file): \(text)  (\(Int(Date().timeIntervalSince(t0) * 1000)) ms to transcribe)")
             guard confirmLaunchTask(text) else {
-                task = text
-                append("launch task not confirmed; press Run to start it")
+                typed = text
+                append("launch task not confirmed; it waits in the bar's text field")
                 return
             }
             handleSpoken(text, speechEnd: Date())
@@ -401,12 +462,14 @@ final class HUDModel: ObservableObject {
 
     // MARK: Run
 
-    /// Sends the command in the text field as a final utterance. While the agent acts this is
-    /// the correction: the core cancels its stream and re-plans with the new words.
-    func run() {
-        let text = task.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        guard let live = prepareLive() else { finishIfAsked(); return }
+    /// Sends a command (spoken, typed in the bar, or from launch arguments) as a final utterance.
+    /// While the agent acts this is the correction: the core cancels its stream and re-plans with
+    /// the new words. Returns whether it was sent.
+    @discardableResult
+    func run(_ command: String) -> Bool {
+        let text = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        guard let live = prepareLive() else { finishIfAsked(); return false }
 
         // Act on the app the user was in, not on this HUD.
         let me = ProcessInfo.processInfo.processIdentifier
@@ -426,11 +489,12 @@ final class HUDModel: ObservableObject {
         defer { gate.withdraw() }
         do {
             try live.say(text, final: true)
-            task = ""
+            return true
         } catch {
             append("utterance failed: \(error)")
             activity.fail("명령을 보내지 못했어요")
             dropAgent()
+            return false
         }
     }
 
@@ -468,7 +532,7 @@ final class HUDModel: ObservableObject {
         agentFingerprint = LocalSettings.agentFingerprint(environment: Self.appEnvironment)
         var config = LLMConfig.resolve(environment: Self.appEnvironment)
         // Crops of changed regions only reach the model when screenshots are on.
-        if UserDefaults.standard.bool(forKey: "SendScreenshot") { config.sendScreenshot = true }
+        if AppDefaults.store.bool(forKey: "SendScreenshot") { config.sendScreenshot = true }
         let keySource = config.apiKeySource ?? "none"
         let bridge = AgentBridge(executableURL: agent,
                                  environment: config.childEnvironment(),
@@ -644,9 +708,8 @@ final class HUDModel: ObservableObject {
                 do { try live.reset() } catch { append("reset failed: \(error)"); return }
             }
         }
-        log.removeAll()
+        clearLog()
         heard = ""
-        task = ""
         typed = ""
         activity = AgentActivity()
         append("— new conversation —")
@@ -713,9 +776,7 @@ final class HUDModel: ObservableObject {
         bar?.endEditing()
         expanded = false
         if let app = targetApp, !app.isTerminated { app.activate() }
-        task = text
-        run()
-        if task.isEmpty { typed = "" }
+        if run(text) { typed = "" }
     }
 
     /// Allow / Deny in the bar. Allow is ignored during the gate's arming delay.
@@ -732,14 +793,13 @@ final class HUDModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
-    /// The gate opened a prompt: show it on the bar (even if the user hid the bar) with a sound
-    /// and a haptic tap.
+    /// The gate opened a prompt: show it on the bar with a sound and a haptic tap. A hidden bar
+    /// shows for the prompt (`updateBar`) and hides again after it; `barHidden` is left alone.
     private func confirmOpened(id: String, action: Action, reason: String, detail: String,
                                labels: [String: String]) {
         guard gate.openId == id else { return }  // withdrawn while this hop was queued
         activity.confirmRequested(id: id, action: action, reason: reason, detail: detail, label: { labels[$0] })
         shownConfirmId = id
-        barHidden = false
         NSSound(named: "Funk")?.play()
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         append("confirm \(id): \(Self.loggable(action)) — asking in the bar (\(reason))")
@@ -842,13 +902,27 @@ final class HUDModel: ObservableObject {
 
     /// The edge the user chose for the bar (`BarPlacement` default, "bottom" or "top").
     private var storedPlacement: BarPlacement {
-        UserDefaults.standard.string(forKey: "BarPlacement").flatMap(BarPlacement.init(rawValue:)) ?? .bottom
+        AppDefaults.store.string(forKey: "BarPlacement").flatMap(BarPlacement.init(rawValue:)) ?? .bottom
+    }
+
+    private var storedShowWhenIdle: Bool {
+        AppDefaults.store.object(forKey: "BarShowWhenIdle") as? Bool ?? true
+    }
+
+    /// Some default changed (the Settings window, or `defaults write`). Re-places or hides the bar
+    /// right away if its placement or idle visibility changed; the other keys apply later.
+    private func defaultsChanged() {
+        guard bar != nil, storedPlacement != appliedPlacement || storedShowWhenIdle != appliedShowWhenIdle
+        else { return }
+        updateBar()
     }
 
     /// Places the bar for the current activity and shows or hides it.
     private func updateBar() {
         guard let bar else { return }
-        let showWhenIdle = UserDefaults.standard.object(forKey: "BarShowWhenIdle") as? Bool ?? true
+        let showWhenIdle = storedShowWhenIdle
+        appliedPlacement = storedPlacement
+        appliedShowWhenIdle = showWhenIdle
         let wanted: Bool
         switch activity.phase {
         case .confirm, .listening: wanted = true
@@ -949,102 +1023,41 @@ struct BarRoot: View {
     }
 }
 
-struct HUDView: View {
-    @ObservedObject var model: HUDModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button {
-                    model.toggleListening()
-                } label: {
-                    Image(systemName: model.listening ? "mic.fill" : "mic")
-                        .foregroundColor(model.listening ? .red : .primary)
-                        .frame(width: 18)
-                }
-                .help("Speak a command (⌥Space)")
-                TextField(model.acting ? "Correction — or just speak" : "Task, e.g. TextEdit 새 문서에 '안녕' 이라고 써줘",
-                          text: $model.task)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { model.run() }
-                Button(model.acting ? "Send" : "Run") { model.run() }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(model.task.isEmpty)
-                    .help(model.acting ? "Re-plan the current command with this text" : "Run this command")
-                if model.acting {
-                    Button("Stop") { model.stop() }.keyboardShortcut(".", modifiers: .command)
-                        .help("Pause the agent; it keeps the conversation (moving the mouse does the same)")
-                }
-            }
-            HStack(spacing: 6) {
-                Circle().fill(stateColor).frame(width: 8, height: 8)
-                Text(model.liveState).font(.caption.monospaced())
-                if model.listening || !model.heard.isEmpty {
-                    Text(model.listening ? "🎙 \(model.heard.isEmpty ? "듣고 있어요…" : model.heard)" : "heard: \(model.heard)")
-                        .font(.callout)
-                        .foregroundColor(model.listening ? .red : .secondary)
-                        .lineLimit(2)
-                }
-            }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(model.log.enumerated()), id: \.offset) { i, line in
-                            Text(line).font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled).id(i)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .onChange(of: model.log.count) { n in
-                    if n > 0 { proxy.scrollTo(n - 1, anchor: .bottom) }
-                }
-            }
-            .frame(minHeight: 160)
-            HStack {
-                Text(model.status).font(.caption2).foregroundColor(.secondary)
-                Spacer()
-                if !model.screenWatching {
-                    Button("Enable screen watching") { model.enableScreenWatching() }
-                        .help("Asks for Screen Recording: lets observations carry changed regions and wait for pages to settle")
-                }
-                Button("New conversation") { model.newConversation() }
-                    .disabled(model.acting)
-                    .help("Forget earlier commands (sends reset to the agent)")
-            }
-        }
-        .padding(12)
-        .frame(minWidth: 520, minHeight: 300)
-    }
-
-    private var stateColor: Color {
-        switch model.liveState {
-        case "acting": return .green
-        case "paused": return .orange
-        default: return .secondary
-        }
-    }
-}
-
+/// Launch: an accessory app (no Dock icon) whose surfaces are the floating bar and the menu bar
+/// item. Owns the one `HUDModel` the scenes share.
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    let model = HUDModel()
+    private var hotKey: HotKey?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        model.prepareBar()
+        let model = self.model
+        if hotKey == nil {
+            hotKey = HotKey { MainActor.assumeIsolated { model.toggleListening() } }
+        }
+        model.onLaunch()
+    }
+
+    /// Closing the activity log or Settings leaves the bar and the menu bar item running.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
 @main
 struct SkydiveApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = HUDModel()
-    @State private var hotKey: HotKey?
 
     var body: some Scene {
-        WindowGroup("open-skydive") {
-            HUDView(model: model)
-                .onAppear {
-                    NSApp.setActivationPolicy(.regular)
-                    for w in NSApp.windows { w.level = .floating }
-                    if hotKey == nil { hotKey = HotKey { model.toggleListening() } }
-                    model.onLaunch()
-                }
+        MenuBarExtra("Open Skydive", systemImage: "sparkles") {
+            MenuBarContent(model: delegate.model)
+        }
+        .menuBarExtraStyle(.menu)
+        Window("활동 로그", id: ActivityLogView.windowId) {
+            ActivityLogView(model: delegate.model)
+        }
+        Settings {
+            SettingsView()
         }
     }
 }
