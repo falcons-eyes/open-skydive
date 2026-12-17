@@ -42,6 +42,14 @@ public enum LLMTunnel {
         return base.contains("127.0.0.1:\(t.localPort)") || base.contains("localhost:\(t.localPort)")
     }
 
+    /// `ssh` arguments for the background tunnel. Keepalives make an idle tunnel survive NAT and
+    /// server idle timeouts, and make a dead link exit (so `ensure` reopens it) instead of hanging.
+    public static func sshArguments(forward: String, host: String) -> [String] {
+        ["-f", "-N", "-o", "ExitOnForwardFailure=yes", "-o", "BatchMode=yes",
+         "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+         "-L", forward, "--", host]
+    }
+
     /// Opens the tunnel if it is needed and down. Returns a human-readable status line.
     @discardableResult
     public static func ensure(environment: [String: String] = ProcessInfo.processInfo.environment) -> (ok: Bool, message: String) {
@@ -52,8 +60,7 @@ public enum LLMTunnel {
         if isUp(port: port) { return (true, "LLM tunnel: up (127.0.0.1:\(port))") }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        p.arguments = ["-f", "-N", "-o", "ExitOnForwardFailure=yes", "-o", "BatchMode=yes",
-                       "-o", "ConnectTimeout=5", "-L", forward, "--", sshHost]
+        p.arguments = sshArguments(forward: forward, host: sshHost)
         let err = Pipe()
         p.standardError = err
         p.standardOutput = FileHandle.nullDevice

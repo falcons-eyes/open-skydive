@@ -520,10 +520,22 @@ final class HUDModel: ObservableObject {
     /// it is not running. Nil (with the reason logged, and shown on the bar if `reportToBar`) if
     /// something is missing.
     private func prepareLive(reportToBar: Bool = true) -> LiveSession? {
-        if let live, let bridge, bridge.isRunning, live.isRunning { return live }
         func fail(_ message: String, fix: FixLink? = nil) -> LiveSession? {
             if reportToBar { activity.fail(message, fix: fix) }
             return nil
+        }
+        if let live, let bridge, bridge.isRunning, live.isRunning {
+            // The agent outlives the SSH tunnel (an idle link can drop): re-check it on every
+            // command, or each one fails with "connection refused" until the app restarts.
+            if LLMTunnel.isNeeded(environment: Self.appEnvironment),
+               let port = LLMTunnel.configured(environment: Self.appEnvironment)?.localPort,
+               !LLMTunnel.isUp(port: port) {
+                let tunnel = LLMTunnel.ensure(environment: Self.appEnvironment)
+                append(tunnel.message)
+                refreshStatus()
+                guard tunnel.ok else { return fail("LLM 터널을 열지 못했어요") }
+            }
+            return live
         }
         guard AXDesktop.isTrusted(prompt: true) else {
             append(AXDesktop.permissionHelp)
