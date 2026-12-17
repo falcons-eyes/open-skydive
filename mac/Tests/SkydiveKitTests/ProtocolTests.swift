@@ -235,6 +235,15 @@ final class LocalSettingsTests: XCTestCase {
         XCTAssertEqual(d.account, "acc")
     }
 
+    /// The status-only key source: env wins, a missing Keychain item is nil (and never prompts).
+    func testAPIKeySourceWithoutReadingTheKey() {
+        XCTAssertEqual(LLMConfig.apiKeySource(environment: ["SKYDIVE_LLM_API_KEY": "sk-test"]), "env")
+        let missing = ["SKYDIVE_KEYCHAIN_SERVICE": "open-skydive-test-\(UUID().uuidString)",
+                       "SKYDIVE_KEYCHAIN_ACCOUNT": "none"]
+        XCTAssertNil(LLMConfig.apiKeySource(environment: missing))
+        XCTAssertFalse(LLMConfig.keychainItemExists(service: missing["SKYDIVE_KEYCHAIN_SERVICE"]!, account: "none"))
+    }
+
     func testAgentFingerprintChangesWithSettings() {
         // Every setting is set explicitly so the result never depends on the machine's defaults domain.
         let base = ["SKYDIVE_LLM_BASE_URL": "http://127.0.0.1:8000/v1", "SKYDIVE_LLM_MODEL": "model-a",

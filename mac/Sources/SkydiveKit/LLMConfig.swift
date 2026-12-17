@@ -2,6 +2,9 @@ import Foundation
 #if canImport(Security)
 import Security
 #endif
+#if canImport(LocalAuthentication)
+import LocalAuthentication
+#endif
 
 /// LLM settings handed to the core through its environment (see PROTOCOL.md "Config").
 /// The API key is never printed, logged, written to disk or put on argv.
@@ -63,6 +66,37 @@ public struct LLMConfig: Sendable {
         if sendScreenshot { env["SKYDIVE_SEND_SCREENSHOT"] = "1" }
         if let k = apiKey { env[Self.apiKeyEnv] = k }
         return env
+    }
+
+    /// Where `resolve` would take the key from ("env", "keychain" or nil), without reading it:
+    /// for status display. Never decrypts the Keychain item and never shows a Keychain prompt.
+    public static func apiKeySource(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        if let k = environment[apiKeyEnv], !k.isEmpty { return "env" }
+        let item = LocalSettings.keychainItem(environment: environment)
+        return keychainItemExists(service: item.service, account: item.account) ? "keychain" : nil
+    }
+
+    /// Whether the generic-password item exists. Asks for no data and no attributes back, so the
+    /// secret is never decrypted, and forbids authentication UI (`LAContext.interactionNotAllowed`,
+    /// the replacement for the deprecated `kSecUseAuthenticationUIFail`): an item that would need
+    /// a prompt answers `errSecInteractionNotAllowed` instead, which still means it exists. False
+    /// on non-Apple platforms.
+    public static func keychainItemExists(service: String, account: String) -> Bool {
+        #if canImport(Security) && canImport(LocalAuthentication)
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationContext as String: context,
+        ]
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        return status == errSecSuccess || status == errSecInteractionNotAllowed
+        #else
+        return false
+        #endif
     }
 
     /// Generic-password lookup via Security framework. Returns nil on non-Apple platforms.

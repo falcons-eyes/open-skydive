@@ -158,15 +158,21 @@ final class HUDModel: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.defaultsChanged() }
         }
-        // The menu bar item's menu is opening: show current permissions and tunnel state.
+        // The menu bar item's menu is opening: show current permissions and tunnel state. Only
+        // that menu (recognized by its own item), not the bar field's or a picker's.
         NotificationCenter.default.addObserver(
             forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshStatus() }
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let menu = note.object as? NSMenu, MenuBarContent.isStatusMenu(menu) else { return }
+                self?.refreshStatus()
+            }
         }
     }
 
-    func append(_ line: String) {
+    /// Adds a line to the log window and the log file, redacted once here for both.
+    func append(_ raw: String) {
+        let line = Self.redactTyped(raw)
         log.append(line)
         if log.count > 500 {
             logDropped += log.count - 500
@@ -186,10 +192,11 @@ final class HUDModel: ObservableObject {
     }
 
     /// The log file keeps timings and outcomes, not what was typed: text the agent types can be a
-    /// password or a private message. Owner-only, rotated at 5 MB (one previous file kept).
+    /// password or a private message (`append` redacts the line first). Owner-only, rotated at
+    /// 5 MB (one previous file kept).
     private static func writeLog(_ line: String) {
         let stamp = ISO8601DateFormatter().string(from: Date())
-        let data = Data("\(stamp) \(redactTyped(line))\n".utf8)
+        let data = Data("\(stamp) \(line)\n".utf8)
         let fm = FileManager.default
         if let size = (try? fm.attributesOfItem(atPath: logURL.path))?[.size] as? Int, size > 5_000_000 {
             let old = logURL.appendingPathExtension("1")
@@ -263,17 +270,17 @@ final class HUDModel: ObservableObject {
             if confirmLaunchTask(t) {
                 run(t)
             } else {
-                typed = t
-                append("launch task not confirmed; it waits in the bar's text field")
+                showWaitingTask(t)
             }
         }
     }
 
     func refreshStatus(promptAX: Bool = false) {
         let ax = AXDesktop.isTrusted(prompt: promptAX)
-        let llm = LLMConfig.resolve(environment: Self.appEnvironment)
-        let key = llm.apiKeySource ?? "missing"
-        let endpoint = URL(string: llm.baseURL ?? "http://127.0.0.1:30590/v1").map { "\($0.host ?? "?"):\($0.port.map(String.init) ?? "")" } ?? "?"
+        // Existence only: the status never reads (decrypts) the key.
+        let key = LLMConfig.apiKeySource(environment: Self.appEnvironment) ?? "missing"
+        let baseURL = LocalSettings.value(env: "SKYDIVE_LLM_BASE_URL", key: "LLMBaseURL", environment: Self.appEnvironment)
+        let endpoint = URL(string: baseURL ?? "http://127.0.0.1:30590/v1").map { "\($0.host ?? "?"):\($0.port.map(String.init) ?? "")" } ?? "?"
         let tunnel = LLMTunnel.configured(environment: Self.appEnvironment).map { LLMTunnel.isNeeded(environment: Self.appEnvironment) ? (LLMTunnel.isUp(port: $0.localPort) ? "up" : "down") : "n/a" } ?? "n/a"
         let screen = screenWatching ? "watching" : (ScreenWatcher.hasPermission ? "off" : "not allowed?")
         status = "Accessibility: \(ax ? "ok" : "NOT allowed")  ·  LLM: \(endpoint)  ·  API key: \(key)  ·  tunnel: \(tunnel)  ·  screen: \(screen)  ·  speech: \(voice.supportsOnDevice ? "on-device" : "server") ko-KR"
@@ -437,8 +444,7 @@ final class HUDModel: ObservableObject {
             let text = try await voice.transcribe(file: URL(fileURLWithPath: path))
             append("heard (file): \(text)  (\(Int(Date().timeIntervalSince(t0) * 1000)) ms to transcribe)")
             guard confirmLaunchTask(text) else {
-                typed = text
-                append("launch task not confirmed; it waits in the bar's text field")
+                showWaitingTask(text)
                 return
             }
             handleSpoken(text, speechEnd: Date())
@@ -446,6 +452,16 @@ final class HUDModel: ObservableObject {
             append("voice file: \(error)")
             if quitWhenDone { NSApp.terminate(nil) }
         }
+    }
+
+    /// A launch task the user did not confirm: put it in the bar's field and open the expanded
+    /// panel so it is visible (even if the bar was hidden), without focusing the field or making
+    /// the panel key. The user can send it with Return after clicking the field.
+    private func showWaitingTask(_ text: String) {
+        typed = text
+        barHidden = false
+        expanded = true
+        append("launch task not confirmed; it waits in the bar's text field")
     }
 
     /// Tasks that arrive through launch arguments could come from any local process; since this
