@@ -342,6 +342,9 @@ impl LiveAgent {
         if let Some(m) = first {
             self.deferred.push_back(m);
         }
+        if self.llm.config().prewarm {
+            self.prefill_system_prompt();
+        }
         loop {
             let Some(msg) = self.next_msg(io).await else {
                 return Ok(());
@@ -415,6 +418,20 @@ impl LiveAgent {
         for s in self.said.iter_mut().filter(|s| s.outcome.is_none()) {
             s.outcome = Some(outcome.clone());
         }
+    }
+
+    /// Prefill the system prompt (the long, fixed part of every request) while nobody is waiting:
+    /// the first command then starts from a cached prefix. Not counted as a warm-up.
+    fn prefill_system_prompt(&self) {
+        let mut prompt = self.timeline.prompt(Some(1));
+        prompt.messages = vec![ChatMsg::user("(warm-up)")];
+        let llm = self.llm.clone();
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            let mut s = llm.stream_lazy(prompt);
+            let _ = s.next().await;
+            eprintln!("[skydive-agent] system prompt prefill {} ms", t0.elapsed().as_millis());
+        });
     }
 
     /// Prefill the server's cache with the pending events while the user is still speaking.

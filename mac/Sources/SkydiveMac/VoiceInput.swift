@@ -34,7 +34,10 @@ public enum VoiceError: Error, CustomStringConvertible {
 /// `maxDuration`, or when `stop()` is called; then `onFinal` gets the transcript (or an error).
 public final class VoiceInput: @unchecked Sendable {
     public let locale: Locale
-    public var silenceTimeout: TimeInterval = 1.2
+    /// 0.7 s: the partial transcript already holds the words, so a shorter wait only costs a
+    /// cut-off when the speaker pauses mid-sentence (Settings can lengthen it).
+    public static let defaultSilenceTimeout: TimeInterval = 0.7
+    public var silenceTimeout: TimeInterval = VoiceInput.defaultSilenceTimeout
     public var maxDuration: TimeInterval = 15
     /// Leading wake words that are stripped from the transcript ("스카이, 메모 써줘" -> "메모 써줘").
     public var wakeWords = ["스카이다이브", "스카이", "skydive", "sky"]

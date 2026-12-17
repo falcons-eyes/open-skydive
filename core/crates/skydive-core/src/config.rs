@@ -41,6 +41,9 @@ pub struct Config {
     pub context_chars: usize,
     /// Live mode: longest wait for the screen to settle after a screen-changing action.
     pub settle_max_ms: u64,
+    /// Live mode: prefill the system prompt into the server's cache as soon as the agent starts,
+    /// so the first command does not pay for it (`SKYDIVE_PREWARM=1`, set by the app).
+    pub prewarm: bool,
 }
 
 impl fmt::Debug for Config {
@@ -59,6 +62,7 @@ impl fmt::Debug for Config {
             .field("memory_turns", &self.memory_turns)
             .field("context_chars", &self.context_chars)
             .field("settle_max_ms", &self.settle_max_ms)
+            .field("prewarm", &self.prewarm)
             .finish()
     }
 }
@@ -82,6 +86,7 @@ impl Default for Config {
             memory_turns: 16,
             context_chars: 120_000,
             settle_max_ms: 3000,
+            prewarm: false,
         }
     }
 }
@@ -143,6 +148,7 @@ impl Config {
             memory_turns: num("SKYDIVE_MEMORY_TURNS", d.memory_turns as u32)? as usize,
             context_chars: (num("SKYDIVE_CONTEXT_CHARS", d.context_chars as u32)? as usize).max(4000),
             settle_max_ms: num("SKYDIVE_SETTLE_MAX_MS", d.settle_max_ms as u32)? as u64,
+            prewarm: flag("SKYDIVE_PREWARM"),
         })
     }
 }
@@ -187,6 +193,8 @@ mod tests {
         assert_eq!(c.max_tokens, 1024);
         assert_eq!(c.max_steps, 20);
         assert!(!c.allow_han && !c.send_screenshot && c.api_key.is_none());
+        assert!(!c.prewarm, "only the app asks for a prefill at start");
+        assert!(cfg(&[("SKYDIVE_PREWARM", "1")]).unwrap().prewarm);
     }
 
     #[test]

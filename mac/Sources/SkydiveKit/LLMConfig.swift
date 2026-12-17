@@ -21,6 +21,8 @@ public struct LLMConfig: Sendable {
     public var maxSteps: Int?
     /// Send screenshot crops to the model (`SKYDIVE_SEND_SCREENSHOT=1`).
     public var sendScreenshot = false
+    /// Prefill the system prompt when the agent starts (`SKYDIVE_PREWARM=1`).
+    public var prewarm = false
     /// Where the key came from ("env", "keychain" or nil); safe to display.
     public private(set) var apiKeySource: String?
     private var apiKey: String?
@@ -64,6 +66,7 @@ public struct LLMConfig: Sendable {
         if let v = reasoningEffort { env["SKYDIVE_REASONING_EFFORT"] = v }
         if let v = maxSteps { env["SKYDIVE_MAX_STEPS"] = String(v) }
         if sendScreenshot { env["SKYDIVE_SEND_SCREENSHOT"] = "1" }
+        if prewarm { env["SKYDIVE_PREWARM"] = "1" }
         if let k = apiKey { env[Self.apiKeyEnv] = k }
         return env
     }

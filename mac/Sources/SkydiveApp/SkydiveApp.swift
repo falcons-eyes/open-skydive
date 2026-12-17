@@ -8,7 +8,7 @@
 // Voice: click the idle bar or press ⌥Space anywhere and speak (Korean by default). The first
 // partial transcript is sent at once as `utterance{final:false}` so the core can prefill the
 // screen while you are still talking; the full transcript follows as `final:true` when you stop
-// (~1.2 s of silence). Typed commands are sent as `final:true`.
+// (~0.7 s of silence, Settings). Typed commands are sent as `final:true`.
 //
 // Taking back control: Stop, or simply moving the mouse / typing in another app while the agent
 // acts, sends `user_activity`; the agent pauses but keeps its context. "새 대화" sends
@@ -246,6 +246,22 @@ final class HUDModel: ObservableObject {
         updateBar()
     }
 
+    /// Opens the tunnel and starts the agent (which prefills the system prompt) shortly after
+    /// launch, so the first command skips the SSH handshake, the agent start and the prefill.
+    /// Quietly: a problem is reported when a command needs it.
+    private func prewarmSoon() {
+        guard !CommandLine.arguments.contains("--task"), !CommandLine.arguments.contains("--voice-file") else { return }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard self.live == nil, AXDesktop.isTrusted() else { return }
+            guard let live = self.prepareLive(reportToBar: false) else { return }
+            // The agent picks its mode from the first message: an idle core ignores user
+            // activity, so this only starts live mode now (and its system prompt prefill).
+            try? live.userActivity("launch")
+            self.append("prewarm: tunnel and agent ready")
+        }
+    }
+
     func onLaunch() {
         guard !launched else { return }
         launched = true
@@ -260,6 +276,7 @@ final class HUDModel: ObservableObject {
         }
         append("pointer: \(desktop.pointerMode == .virtual ? "agent cursor (your mouse stays yours)" : "system cursor")")
         Task { await startScreenWatching() }
+        prewarmSoon()
         let args = CommandLine.arguments
         func arg(_ name: String) -> String? {
             guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
@@ -375,6 +392,7 @@ final class HUDModel: ObservableObject {
             }
             heard = ""
             partialSent = false
+            voice.silenceTimeout = Self.silenceTimeout
             do {
                 try voice.listen(onPartial: { text in
                     Task { @MainActor in self.heardPartial(text) }
@@ -516,6 +534,12 @@ final class HUDModel: ObservableObject {
         }
     }
 
+    /// Seconds of silence that end an utterance (Settings; 0.7 by default, 0.4–2).
+    static var silenceTimeout: TimeInterval {
+        let v = AppDefaults.store.object(forKey: "SilenceTimeout") as? Double ?? VoiceInput.defaultSilenceTimeout
+        return min(2, max(0.4, v))
+    }
+
     private static let accessibilityMissing = "손쉬운 사용 권한이 필요해요"
 
     /// Checks permissions and the tunnel, then returns the live session, starting the agent if
@@ -566,6 +590,7 @@ final class HUDModel: ObservableObject {
         let vision = AppDefaults.store.object(forKey: "Vision") as? Bool ?? true
         desktop.vision = vision
         if vision || AppDefaults.store.bool(forKey: "SendScreenshot") { config.sendScreenshot = true }
+        config.prewarm = true
         let keySource = config.apiKeySource ?? "none"
         let bridge = AgentBridge(executableURL: agent,
                                  environment: config.childEnvironment(),
