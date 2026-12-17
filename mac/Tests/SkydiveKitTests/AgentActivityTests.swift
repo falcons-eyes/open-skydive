@@ -225,14 +225,73 @@ final class AgentActivityTests: XCTestCase {
     func testDisplaySafeCapsCombiningMarks() {
         let zalgo = "x" + String(repeating: "\u{301}", count: 300)
         XCTAssertEqual(zalgo.count, 1)
-        XCTAssertEqual(AgentActivity.displaySafe(zalgo, max: 60), "x⟨+300⟩")
-        // Up to four combining marks stay as they are; five collapse.
+        // The first four marks of a run stay; only the rest collapse, counted.
+        XCTAssertEqual(AgentActivity.displaySafe(zalgo, max: 60),
+                       "x" + String(repeating: "\u{301}", count: 4) + "⟨+296⟩")
+        // Up to four combining marks stay as they are; a fifth collapses on its own.
         let four = "e\u{301}\u{302}\u{303}\u{304}"
         XCTAssertEqual(AgentActivity.displaySafe(four, max: 60), four)
-        XCTAssertEqual(AgentActivity.displaySafe("e\u{301}\u{302}\u{303}\u{304}\u{305}", max: 60), "e⟨+5⟩")
+        XCTAssertEqual(AgentActivity.displaySafe(four + "\u{305}", max: 60), four + "⟨+1⟩")
         // Ordinary Korean, precomposed or as jamo, is untouched.
         XCTAssertEqual(AgentActivity.displaySafe("한글", max: 60), "한글")
         XCTAssertEqual(AgentActivity.displaySafe("\u{1112}\u{1161}\u{11AB}", max: 60), "\u{1112}\u{1161}\u{11AB}")
+    }
+
+    func testCollapseKeepsFormatScalarsInsideCluster() {
+        let m = ["\u{301}", "\u{302}", "\u{303}", "\u{304}", "\u{305}", "\u{306}"].joined()
+        let tail = "\u{307}\u{308}"
+        let kept = String(m.unicodeScalars.prefix(4).map(Character.init))
+        // U+202E is a grapheme Control, so Swift cuts the cluster around it; it still shows as an
+        // escape, and each run of marks is capped on its own.
+        XCTAssertEqual(AgentActivity.displaySafe("x" + m + "\u{202E}" + tail, max: 60),
+                       "x" + kept + "⟨+2⟩" + "⟨U+202E⟩" + tail)
+        // Format scalars that do stay inside one Character (ZWNJ, ZWJ, a tag character) are
+        // escaped individually, never folded into the "⟨+N⟩" count.
+        for (format, escape) in [("\u{200C}", "⟨U+200C⟩"), ("\u{200D}", "⟨U+200D⟩"), ("\u{E0041}", "⟨U+E0041⟩")] {
+            let s = "x" + m + format + tail
+            XCTAssertEqual(s.count, 1)
+            XCTAssertEqual(AgentActivity.displaySafe(s, max: 60), "x" + kept + "⟨+2⟩" + escape + tail)
+        }
+        // Many tag characters after a base (hidden text riding on one Character) all show.
+        let tags = "a" + String(repeating: "\u{E0041}", count: 8)
+        XCTAssertEqual(tags.count, 1)
+        XCTAssertEqual(AgentActivity.displaySafe(tags, max: 200),
+                       "a" + String(repeating: "⟨U+E0041⟩", count: 8))
+    }
+
+    func testTooltipNeverCollapses() {
+        var a = AgentActivity()
+        let zalgo = "x" + String(repeating: "\u{301}", count: 300) + "\u{200D}" + "\u{302}"
+        let action = Action.typeText(zalgo)
+        a.confirmRequested(id: "c10", action: action, reason: "r",
+                           detail: AgentActivity.confirmDetail(for: action, role: nil), label: none)
+        let d = a.confirm!.detailDisplay(max: 32)
+        // The line collapses the long run; the tooltip shows every mark, still escaping ZWJ.
+        XCTAssertEqual(d.body, "\"x" + String(repeating: "\u{301}", count: 4) + "⟨+296⟩⟨U+200D⟩\u{302}\"")
+        XCTAssertEqual(d.full, "\"x" + String(repeating: "\u{301}", count: 300) + "⟨U+200D⟩\u{302}\"")
+        XCTAssertEqual(AgentActivity.safeDisplay(zalgo, max: .max, collapseMarks: false).text,
+                       "x" + String(repeating: "\u{301}", count: 300) + "⟨U+200D⟩\u{302}")
+    }
+
+    func testNoteShowsScalarCountWhenMarksPresent() {
+        func note(_ text: String, max: Int = 32) -> String? {
+            var a = AgentActivity()
+            let action = Action.typeText(text)
+            a.confirmRequested(id: "c11", action: action, reason: "r",
+                               detail: AgentActivity.confirmDetail(for: action, role: nil), label: none)
+            return a.confirm!.detailDisplay(max: max).note
+        }
+        // 4 characters, 10 scalars: the note says both; "N자" still equals text.count.
+        let marked = "e" + String(repeating: "\u{301}", count: 6) + "abc"
+        XCTAssertEqual(marked.count, 4)
+        XCTAssertEqual(note(marked), "(4자 · 코드포인트 10개)")
+        XCTAssertEqual(AgentActivity.title(for: .typeText(marked), label: none), "글자 입력 (4자)")
+        // Cut, and with right-to-left text.
+        XCTAssertEqual(note(marked + String(repeating: "가", count: 40)), "(총 44자 · 코드포인트 50개)")
+        XCTAssertEqual(note(marked + "ש"), "(5자 · 코드포인트 11개) (RTL 포함)")
+        // One scalar per character: unchanged.
+        XCTAssertEqual(note("안녕하세요"), "(5자)")
+        XCTAssertEqual(note(String(repeating: "가", count: 40)), "(총 40자)")
     }
 
     func testDisplaySafeEscapesBlankLookingCharacters() {

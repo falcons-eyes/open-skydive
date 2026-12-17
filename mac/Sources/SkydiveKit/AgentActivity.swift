@@ -41,18 +41,23 @@ public struct PendingConfirm: Equatable, Sendable {
 
     /// The detail line as the prompt shows it, at most `max` characters before its notes. Typing:
     /// the escaped text in quotes, always with its length ("(N자)", or "(총 N자)" when cut, the
-    /// same count as "글자 입력 (N자)"). Otherwise `detail` escaped, with "(총 N자)" only when cut.
-    /// "(RTL 포함)" is added when the text has right-to-left characters.
+    /// same count as "글자 입력 (N자)"); when the typed text has characters made of several
+    /// scalars, the scalar count too ("(N자 · 코드포인트 M개)"), so collapsed marks cannot
+    /// understate what will be typed. Otherwise `detail` escaped, with "(총 N자)" only when cut.
+    /// "(RTL 포함)" is added when the text has right-to-left characters. `full` (the tooltip)
+    /// never collapses combining marks.
     public func detailDisplay(max: Int) -> ConfirmDetailDisplay {
         let source = typedText ?? detail
         let shown = AgentActivity.safeDisplay(source, max: max)
-        let all = AgentActivity.safeDisplay(source, max: .max)
+        let all = AgentActivity.safeDisplay(source, max: .max, collapseMarks: false)
         let quoted: (String) -> String = { typedText == nil ? $0 : "\"\($0)\"" }
+        let scalars = typedText != nil && shown.scalarCount != shown.count
+            ? " · 코드포인트 \(shown.scalarCount)개" : ""
         var notes: [String] = []
         if shown.isCut {
-            notes.append("(총 \(shown.count)자)")
+            notes.append("(총 \(shown.count)자\(scalars))")
         } else if typedText != nil {
-            notes.append("(\(shown.count)자)")
+            notes.append("(\(shown.count)자\(scalars))")
         }
         if shown.hasRightToLeft { notes.append("(RTL 포함)") }
         return ConfirmDetailDisplay(body: quoted(shown.text),
@@ -76,6 +81,9 @@ public struct SafeDisplay: Equatable, Sendable {
     public let isCut: Bool
     /// The original text's character count.
     public let count: Int
+    /// The original text's Unicode scalar (code point) count; above `count` when a character is
+    /// built from several scalars (combining marks, joiners, CRLF).
+    public let scalarCount: Int
     /// The original text has right-to-left characters (`AgentActivity.containsRightToLeft`).
     public let hasRightToLeft: Bool
 }
@@ -273,20 +281,23 @@ public struct AgentActivity: Equatable, Sendable {
     /// `text` made safe to show on one line, so what is shown is what will run: line breaks
     /// become ⏎ and tabs ⇥; control and format characters (Cc, Cf, Zl, Zp: bidi overrides,
     /// zero-width characters, line/paragraph separators), U+0085 and blank-looking characters
-    /// (`blankScalars`) become a visible "⟨U+XXXX⟩"; a character with more than
-    /// `maxCombiningScalars` combining scalars shows as its base and "⟨+N⟩". Longer than `max`
-    /// characters: cut between characters (never inside an escape) and ended with "…".
-    public static func safeDisplay(_ text: String, max: Int) -> SafeDisplay {
+    /// (`blankScalars`) become a visible "⟨U+XXXX⟩", every one of them, wherever it sits. With
+    /// `collapseMarks`, a run of more than `maxCombiningMarksPerRun` consecutive combining marks
+    /// (Mn, Mc, Me) keeps its first ones and shows the rest as "⟨+N⟩", N the marks hidden from
+    /// that run; nothing else is ever collapsed. Longer than `max` characters: cut between
+    /// characters (never inside an escape) and ended with "…".
+    public static func safeDisplay(_ text: String, max: Int, collapseMarks: Bool = true) -> SafeDisplay {
         var out = ""
         var shown = 0
         var cut = false
         for ch in text {
-            let unit = visible(ch)
+            let unit = visible(ch, collapseMarks: collapseMarks)
             if shown + unit.count > max { cut = true; break }
             out += unit
             shown += unit.count
         }
         return SafeDisplay(text: cut ? out + "…" : out, isCut: cut, count: text.count,
+                           scalarCount: text.unicodeScalars.count,
                            hasRightToLeft: containsRightToLeft(text))
     }
 
@@ -307,23 +318,44 @@ public struct AgentActivity: Equatable, Sendable {
         }
     }
 
-    /// Combining scalars shown per character before the rest collapse into "⟨+N⟩".
-    public static let maxCombiningScalars = 4
+    /// Consecutive combining marks shown before the rest of the run collapse into "⟨+N⟩".
+    public static let maxCombiningMarksPerRun = 4
 
     /// Characters that look blank or invisible without being control or format characters:
     /// Hangul fillers, Braille blank, no-break and typographic spaces.
     static let blankScalars: Set<UInt32> = Set([0x3164, 0x115F, 0x1160, 0xFFA0, 0x2800, 0x00A0, 0x202F, 0x205F,
                                                 0x3000] + Array(0x2000...0x200A))
 
-    /// One character of `safeDisplay`.
-    private static func visible(_ ch: Character) -> String {
+    /// One character of `safeDisplay`. Every scalar goes through `visible(_:)` (shown or escaped)
+    /// except combining marks past the cap in their run, which only add to that run's "⟨+N⟩".
+    private static func visible(_ ch: Character, collapseMarks: Bool) -> String {
         if ch == "\r\n" || ch == "\n" || ch == "\r" { return "⏎" }
         if ch == "\t" { return "⇥" }
-        let scalars = Array(ch.unicodeScalars)
-        if scalars.count > maxCombiningScalars + 1 {
-            return visible(scalars[0]) + "⟨+\(scalars.count - 1)⟩"
+        var out = ""
+        var run = 0      // consecutive combining marks so far
+        var hidden = 0   // of those, collapsed
+        func flush() {
+            if hidden > 0 { out += "⟨+\(hidden)⟩" }
+            run = 0; hidden = 0
         }
-        return scalars.map(visible).joined()
+        for scalar in ch.unicodeScalars {
+            if isCombiningMark(scalar) {
+                run += 1
+                if collapseMarks && run > maxCombiningMarksPerRun { hidden += 1; continue }
+            } else {
+                flush()
+            }
+            out += visible(scalar)
+        }
+        flush()
+        return out
+    }
+
+    private static func isCombiningMark(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark: return true
+        default: return false
+        }
     }
 
     private static func visible(_ scalar: Unicode.Scalar) -> String {
