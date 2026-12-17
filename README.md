@@ -149,7 +149,7 @@ defaults write $D SSHForward "127.0.0.1:30590:127.0.0.1:8000"      # 로컬포�
 
 ### 바
 
-<!-- screenshots: docs/images/bar-*.png (added after the live pass) -->
+![대기 중인 바: "말하려면 ⌥Space"와 키보드 버튼](docs/images/bar-idle.png)
 
 1. 조작할 앱(예: Chrome)을 앞에 띄웁니다. 화면 아래 가운데에 바가 "말하려면 ⌥Space"라고
    떠 있습니다.
