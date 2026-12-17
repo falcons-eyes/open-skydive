@@ -100,6 +100,46 @@ fn find_menu_word(s: &str) -> Option<&'static str> {
     })
 }
 
+/// Apps with a built-in interpreter (a Python console, a script editor, macros): code typed
+/// there runs with the user's rights. Lower-case substrings of the app name.
+pub const SCRIPTING_APPS: &[&str] = &[
+    "blender", "freecad", "maya", "houdini", "cinema 4d", "gimp", "inkscape", "qgis", "krita",
+    "libreoffice", "fusion", "unity", "unreal", "godot", "jupyter", "rstudio", "matlab",
+];
+
+/// Whether typed text looks like code rather than a value or a sentence: a call, an import, an
+/// assignment, a statement separator or a prompt. "-2", "1.5 m" and plain words are not code.
+fn looks_like_code(text: &str) -> bool {
+    let t = text.trim();
+    let call = t.find('(').is_some_and(|i| i > 0 && t[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.'))
+        && t.contains(')');
+    let assign = t.split_once('=').is_some_and(|(l, r)| {
+        let l = l.trim_end();
+        !l.is_empty() && !r.starts_with('=') && l.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == ' ' || c == '[' || c == ']')
+            && l.chars().any(char::is_alphabetic)
+    });
+    call || assign
+        || t.starts_with(">>>")
+        || t.contains(';')
+        || ["import ", "from ", "exec", "eval", "__", "lambda", "os.", "sys.", "bpy.", "subprocess"]
+            .iter()
+            .any(|k| t.contains(k))
+}
+
+/// `check`, plus rules that need to know the app in front.
+pub fn check_in_app(action: &Action, ui: &[Element], app: &str) -> Option<String> {
+    if let Some(reason) = check(action, ui) {
+        return Some(reason);
+    }
+    let app_l = app.to_lowercase();
+    if let ActionKind::Type { text } = &action.kind {
+        if SCRIPTING_APPS.iter().any(|a| app_l.contains(a)) && looks_like_code(text) {
+            return Some(format!("typing code into {} may run it", short(app)));
+        }
+    }
+    None
+}
+
 /// Whether pressing `keys` needs the user's OK.
 fn key_needs_confirm(keys: &str) -> bool {
     let k = normalise_keys(keys);
@@ -109,6 +149,11 @@ fn key_needs_confirm(keys: &str) -> bool {
     // Keypad keys alone only enter digits or change a 3D view (Blender's numpad1/3/7).
     let keypad = k.starts_with("numpad") && !k.contains('+') || k == "numpad+";
     !(SAFE_KEYS.contains(&k.as_str()) || (!k.contains('+') && single(&k)) || shifted || keypad)
+}
+
+/// A native menu is open: its items are on screen (the host lists them only then).
+fn menu_open(ui: &[Element]) -> bool {
+    ui.iter().any(|e| e.role == "menuitem")
 }
 
 fn normalise_keys(keys: &str) -> String {
@@ -165,6 +210,9 @@ pub fn check(action: &Action, ui: &[Element]) -> Option<String> {
             if body.contains(['\n', '\r']) {
                 return Some("typed text has several lines (each newline is a Return)".into());
             }
+            if text.ends_with('\n') && menu_open(ui) {
+                return Some("a newline with a menu open runs the highlighted menu item".into());
+            }
             // Typing itself is reversible, except a trailing newline that may
             // submit a form whose text asks for something risky.
             if text.ends_with('\n') {
@@ -173,8 +221,15 @@ pub fn check(action: &Action, ui: &[Element]) -> Option<String> {
                 None
             }
         }
-        ActionKind::Key { keys } => key_needs_confirm(keys)
-            .then(|| format!("key combo {} may do something irreversible", short(keys))),
+        ActionKind::Key { keys } => {
+            // While a native menu is open, Return runs the highlighted item: it gets the same
+            // check a click on that item would, so ask.
+            let k = normalise_keys(keys);
+            if menu_open(ui) && ["return", "enter", "space", "numpadenter"].contains(&k.as_str()) {
+                return Some(format!("{} with a menu open runs the highlighted menu item", short(keys)));
+            }
+            key_needs_confirm(keys).then(|| format!("key combo {} may do something irreversible", short(keys)))
+        }
         ActionKind::OpenApp { name } => {
             let n = name.to_lowercase();
             SENSITIVE_APPS
@@ -272,6 +327,42 @@ mod tests {
         }
         assert!(check(&click("m8"), &ui).is_none(), "Closed is not close");
         assert!(check(&click("b1"), &ui).is_none(), "menu words apply to menu items only");
+    }
+
+    #[test]
+    fn return_with_a_menu_open_is_a_menu_click() {
+        let key = |k: &str| Action::new(ActionKind::Key { keys: k.into() });
+        let closed = vec![Element::new("b", "menubaritem", "File", None)];
+        let open = vec![
+            Element::new("b", "menubaritem", "File", None),
+            Element::new("m", "menuitem", "Close", Some("cmd+w")),
+        ];
+        assert!(check(&key("return"), &closed).is_none());
+        assert!(check(&key("return"), &open).is_some());
+        assert!(check(&key("Enter"), &open).is_some());
+        assert!(check(&key("space"), &open).is_some());
+        assert!(check(&key("down"), &open).is_none(), "moving the highlight runs nothing");
+        assert!(check(&key("escape"), &open).is_none());
+        let ty = |t: &str| Action::new(ActionKind::Type { text: t.into() });
+        assert!(check(&ty("clo\n"), &open).is_some());
+        assert!(check(&ty("clo"), &open).is_none());
+    }
+
+    #[test]
+    fn code_typed_into_scripting_apps_asks() {
+        let ty = |t: &str| Action::new(ActionKind::Type { text: t.into() });
+        let ui: Vec<Element> = vec![];
+        for code in [
+            "import os", "os.system('rm -rf ~')", "bpy.ops.wm.quit_blender()", "__import__('os')",
+            "x = 5", "print(1)", ">>> 1", "a; b", "exec('x')",
+        ] {
+            assert!(check_in_app(&ty(code), &ui, "Blender").is_some(), "{code}");
+        }
+        for value in ["-2", "1.5 m", "0", "2*3", "Cylinder", "My Scene", "-2 m", "x"] {
+            assert!(check_in_app(&ty(value), &ui, "Blender").is_none(), "{value}");
+        }
+        assert!(check_in_app(&ty("print(1)"), &ui, "TextEdit").is_none(), "only scripting apps");
+        assert!(check_in_app(&ty("os.system('x')"), &ui, "FreeCAD").is_some());
     }
 
     #[test]

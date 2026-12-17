@@ -647,6 +647,10 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
                 if let (id, label) = known {
                     return "\(id) (\(role) \"\(Self.truncate(label, 40))\") is at that point: click it by id"
                 }
+                // A control the list left out (past the element budget, or it appeared since):
+                // a coordinate click would skip the label check a click by id gets. Refuse too.
+                let label = Self.label(of: el)
+                return "a \(role)\(label.isEmpty ? "" : " \"\(Self.truncate(label, 40))\"") is at that point but has no id in this observation: scroll to it or look again, then click it by id"
             }
             guard let parent = Self.elementAttr(el, "AXParent") else { break }
             el = parent

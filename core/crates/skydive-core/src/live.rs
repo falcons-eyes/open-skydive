@@ -599,7 +599,8 @@ impl LiveAgent {
                 r.push(prompt.clone());
             }
             let ui = self.screen.elements.clone();
-            let turn = self.run_turn(io, steps, prompt, &ui).await?;
+            let app = self.screen.app.clone();
+            let turn = self.run_turn(io, steps, prompt, &ui, &app).await?;
             self.timeline.commit(&turn.dispatched.join("\n"));
             self.goal_turns += 1;
             if !turn.results.is_empty() {
@@ -711,12 +712,14 @@ impl LiveAgent {
         step: u32,
         prompt: Prompt,
         ui: &[Element],
+        app: &str,
     ) -> anyhow::Result<TurnResult> {
         let mut t = LiveTurn {
             reobserve: self.llm.config().reobserve_after_nav,
             id_prefix: format!("t{}", self.goal_turns + 1),
             step,
             ui,
+            app,
             t0: Instant::now(),
             stream: Some(self.llm.stream_lazy(prompt)),
             parser: ActionParser::new(),
@@ -902,6 +905,8 @@ struct LiveTurn<'a> {
     id_prefix: String,
     step: u32,
     ui: &'a [Element],
+    /// The app in front, for the safety rules that depend on it.
+    app: &'a str,
     t0: Instant,
     stream: Option<LlmStream>,
     parser: ActionParser,
@@ -1013,7 +1018,7 @@ impl LiveTurn<'_> {
     }
 
     async fn submit<I: Io>(&mut self, io: &mut I, id: String, a: Action) -> anyhow::Result<()> {
-        if let Some(reason) = safety::check(&a, self.ui) {
+        if let Some(reason) = safety::check_in_app(&a, self.ui, self.app) {
             self.first_action.get_or_insert_with(|| ms(self.t0));
             self.emitted += 1;
             io.send(CoreMsg::ConfirmRequest {
