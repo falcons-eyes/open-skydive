@@ -139,6 +139,18 @@ fn is_plain_value(text: &str) -> bool {
     number_with_unit || arithmetic || words
 }
 
+/// Scripting apps whose console runs plain words as commands (MATLAB's "rmdir foo s" and
+/// "quit", IPython's "pip install x"): there only numbers pass without a confirm.
+pub const COMMAND_SYNTAX_APPS: &[&str] = &["matlab", "jupyter", "rstudio", "octave", "ipython", "spyder"];
+
+/// A number with an optional unit, or arithmetic on numbers: never a command anywhere.
+fn is_number(text: &str) -> bool {
+    let t = text.trim();
+    let body = t.strip_prefix(['-', '+']).unwrap_or(t);
+    let body = body.strip_prefix('.').unwrap_or(body);
+    is_plain_value(t) && body.starts_with(|c: char| c.is_ascii_digit())
+}
+
 /// `check`, plus rules that need to know the app in front.
 pub fn check_in_app(action: &Action, ui: &[Element], app: &str) -> Option<String> {
     if let Some(reason) = check(action, ui) {
@@ -146,6 +158,10 @@ pub fn check_in_app(action: &Action, ui: &[Element], app: &str) -> Option<String
     }
     let app_l = app.to_lowercase();
     if let ActionKind::Type { text } = &action.kind {
+        let commands = COMMAND_SYNTAX_APPS.iter().any(|a| app_l.contains(a));
+        if commands && !is_number(text) {
+            return Some(format!("typing \"{}\" into {} may run a command", short(text.trim()), short(app)));
+        }
         if SCRIPTING_APPS.iter().any(|a| app_l.contains(a)) && !is_plain_value(text) {
             return Some(format!("typing \"{}\" into {} may run code", short(text.trim()), short(app)));
         }
@@ -380,6 +396,13 @@ mod tests {
         }
         assert!(check_in_app(&ty("print(1)"), &ui, "TextEdit").is_none(), "only scripting apps");
         assert!(check_in_app(&ty("x = 5"), &ui, "Notes").is_none());
+        for cmd in ["rmdir foo s", "quit", "pip install x", "rm -rf data", "clear all", "-rmdir", "quit\n"] {
+            assert!(check_in_app(&ty(cmd), &ui, "MATLAB").is_some(), "{cmd}");
+            assert!(check_in_app(&ty(cmd), &ui, "Jupyter Notebook").is_some(), "{cmd}");
+        }
+        for n in ["42", "-2.5", "1.5 m", "2*3", "90°"] {
+            assert!(check_in_app(&ty(n), &ui, "MATLAB").is_none(), "{n}");
+        }
         assert!(check_in_app(&ty("os.system('x')"), &ui, "FreeCAD").is_some());
     }
 
