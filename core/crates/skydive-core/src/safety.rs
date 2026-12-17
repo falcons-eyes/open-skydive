@@ -107,23 +107,36 @@ pub const SCRIPTING_APPS: &[&str] = &[
     "libreoffice", "fusion", "unity", "unreal", "godot", "jupyter", "rstudio", "matlab",
 ];
 
-/// Whether typed text looks like code rather than a value or a sentence: a call, an import, an
-/// assignment, a statement separator or a prompt. "-2", "1.5 m" and plain words are not code.
-fn looks_like_code(text: &str) -> bool {
+/// Whether typed text is plainly a value, not code: a number with an optional short unit
+/// ("-2", "1.5 m", "90°", "50%"), arithmetic on numbers with no parentheses ("2*3", "1/4 + 2"),
+/// or plain words ("Cylinder", "My Scene 2", "left-arm_01"). Anything else, code or not, is
+/// confirmed in a scripting app: recognising code is a race against spellings, this fails closed.
+fn is_plain_value(text: &str) -> bool {
     let t = text.trim();
-    let call = t.find('(').is_some_and(|i| i > 0 && t[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.'))
-        && t.contains(')');
-    let assign = t.split_once('=').is_some_and(|(l, r)| {
-        let l = l.trim_end();
-        !l.is_empty() && !r.starts_with('=') && l.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == ' ' || c == '[' || c == ']')
-            && l.chars().any(char::is_alphabetic)
-    });
-    call || assign
-        || t.starts_with(">>>")
-        || t.contains(';')
-        || ["import ", "from ", "exec", "eval", "__", "lambda", "os.", "sys.", "bpy.", "subprocess"]
-            .iter()
-            .any(|k| t.contains(k))
+    if t.is_empty() {
+        return true;
+    }
+    let number_with_unit = {
+        let digits_end = t
+            .char_indices()
+            .find(|&(i, c)| !(c.is_ascii_digit() || c == '.' || c == ',' || (i == 0 && (c == '-' || c == '+'))))
+            .map_or(t.len(), |(i, _)| i);
+        let (num, unit) = t.split_at(digits_end);
+        let unit = unit.trim_start();
+        num.chars().any(|c| c.is_ascii_digit())
+            && unit.chars().count() <= 3
+            && unit.chars().all(|c| c.is_alphabetic() || c == '%' || c == '°')
+    };
+    let arithmetic = t.chars().any(|c| c.is_ascii_digit())
+        && t.chars().all(|c| c.is_ascii_digit() || " .,+-*/".contains(c));
+    // Python can do nothing harmful without "(", "=", ".", "[" or ";", which never pass. A
+    // statement keyword in front still asks (an import runs a module's top-level code).
+    const KEYWORDS: &[&str] = &["import", "from", "del", "exec", "global", "nonlocal", "assert", "raise", "lambda", "with", "yield", "await", "async"];
+    let leading_keyword = t.split_whitespace().next().is_some_and(|w| KEYWORDS.contains(&w.to_lowercase().as_str()));
+    let words = !leading_keyword
+        && t.chars().any(char::is_alphabetic)
+        && t.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '_');
+    number_with_unit || arithmetic || words
 }
 
 /// `check`, plus rules that need to know the app in front.
@@ -133,8 +146,8 @@ pub fn check_in_app(action: &Action, ui: &[Element], app: &str) -> Option<String
     }
     let app_l = app.to_lowercase();
     if let ActionKind::Type { text } = &action.kind {
-        if SCRIPTING_APPS.iter().any(|a| app_l.contains(a)) && looks_like_code(text) {
-            return Some(format!("typing code into {} may run it", short(app)));
+        if SCRIPTING_APPS.iter().any(|a| app_l.contains(a)) && !is_plain_value(text) {
+            return Some(format!("typing \"{}\" into {} may run code", short(text.trim()), short(app)));
         }
     }
     None
@@ -354,14 +367,19 @@ mod tests {
         let ui: Vec<Element> = vec![];
         for code in [
             "import os", "os.system('rm -rf ~')", "bpy.ops.wm.quit_blender()", "__import__('os')",
-            "x = 5", "print(1)", ">>> 1", "a; b", "exec('x')",
+            "x = 5", "print(1)", ">>> 1", "a; b", "exec('x')", "print (1)", "getattr(x,'y') ()",
+            "!rm -rf ~", "%run x", "import\tos", "Cube.001", "1+(2)",
         ] {
             assert!(check_in_app(&ty(code), &ui, "Blender").is_some(), "{code}");
         }
-        for value in ["-2", "1.5 m", "0", "2*3", "Cylinder", "My Scene", "-2 m", "x"] {
+        for value in [
+            "-2", "1.5 m", "0", "2*3", "Cylinder", "My Scene", "-2 m", "x", "90°", "50%", "1,5",
+            "1/4 + 2", "left-arm_01", "원기둥", "\n", "",
+        ] {
             assert!(check_in_app(&ty(value), &ui, "Blender").is_none(), "{value}");
         }
         assert!(check_in_app(&ty("print(1)"), &ui, "TextEdit").is_none(), "only scripting apps");
+        assert!(check_in_app(&ty("x = 5"), &ui, "Notes").is_none());
         assert!(check_in_app(&ty("os.system('x')"), &ui, "FreeCAD").is_some());
     }
 
