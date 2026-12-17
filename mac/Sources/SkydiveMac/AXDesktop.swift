@@ -523,6 +523,13 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         return label.isEmpty ? nil : label
     }
 
+    /// The raw AX role ("AXButton") of an element of the latest observation, or nil. An AX call
+    /// into the target app: keep it off the main thread.
+    public func role(forId id: String) -> String? {
+        guard let el = element(id) else { return nil }
+        return Self.stringAttr(el, "AXRole")
+    }
+
     /// True when the topmost window at `p` is one of our own (the floating bar).
     static func barCover(at p: CGPoint) -> Bool {
         VirtualMouse.topWindow(at: p)?.pid == getpid()

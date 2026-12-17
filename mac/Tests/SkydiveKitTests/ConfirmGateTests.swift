@@ -36,6 +36,7 @@ final class ConfirmGateTests: XCTestCase {
     func testAllowAfterArmingResolvesTrue() async {
         let (gate, clock) = makeGate()
         let task = await startAsk(gate, id: "a")
+        gate.markShown(id: "a")
         clock.advance(0.7)
         XCTAssertTrue(gate.answer(true))
         let result = await task.value
@@ -45,6 +46,7 @@ final class ConfirmGateTests: XCTestCase {
     func testAllowDuringArmingIsIgnored() async {
         let (gate, clock) = makeGate()
         let task = await startAsk(gate, id: "a")
+        gate.markShown(id: "a")
         clock.advance(0.3)
         XCTAssertFalse(gate.answer(true))
         XCTAssertEqual(gate.openId, "a")
@@ -103,6 +105,76 @@ final class ConfirmGateTests: XCTestCase {
         XCTAssertTrue(gate.answer(false))
         let secondResult = await second.value
         XCTAssertFalse(secondResult)
+    }
+
+    func testWithdrawWithOtherIdIsNoOp() async {
+        let (gate, _) = makeGate()
+        let task = await startAsk(gate, id: "b")
+        gate.withdraw(id: "a")
+        XCTAssertEqual(gate.openId, "b")
+        gate.withdraw(id: "b")
+        XCTAssertNil(gate.openId)
+        let result = await task.value
+        XCTAssertFalse(result)
+    }
+
+    func testAnswerWithStaleIdIsNoOp() async {
+        let (gate, clock) = makeGate()
+        let task = await startAsk(gate, id: "b")
+        gate.markShown(id: "b")
+        clock.advance(1)
+        XCTAssertFalse(gate.answer(id: "a", true))
+        XCTAssertFalse(gate.answer(id: "a", false))
+        XCTAssertEqual(gate.openId, "b")
+        XCTAssertTrue(gate.answer(id: "b", true))
+        let result = await task.value
+        XCTAssertTrue(result)
+    }
+
+    func testAllowRefusedBeforeMarkShown() async {
+        let (gate, clock) = makeGate()
+        let task = await startAsk(gate, id: "a")
+        clock.advance(5)
+        XCTAssertFalse(gate.answer(true))
+        XCTAssertFalse(gate.answer(id: "a", true))
+        // Shown for another prompt id: still not armed.
+        gate.markShown(id: "other")
+        clock.advance(5)
+        XCTAssertFalse(gate.answer(id: "a", true))
+        XCTAssertEqual(gate.openId, "a")
+        // Deny works without markShown.
+        XCTAssertTrue(gate.answer(id: "a", false))
+        let result = await task.value
+        XCTAssertFalse(result)
+    }
+
+    func testArmingCountsFromMarkShown() async {
+        let (gate, clock) = makeGate()
+        let task = await startAsk(gate, id: "a")
+        clock.advance(2)
+        gate.markShown(id: "a")
+        clock.advance(0.5)
+        XCTAssertFalse(gate.answer(id: "a", true))
+        // Shown again (the bar moved): the clock restarts.
+        gate.markShown(id: "a")
+        clock.advance(0.5)
+        XCTAssertFalse(gate.answer(id: "a", true))
+        clock.advance(0.2)
+        XCTAssertTrue(gate.answer(id: "a", true))
+        let result = await task.value
+        XCTAssertTrue(result)
+    }
+
+    func testNewPromptNeedsItsOwnMarkShown() async {
+        let (gate, clock) = makeGate()
+        let first = await startAsk(gate, id: "one")
+        gate.markShown(id: "one")
+        let second = await startAsk(gate, id: "two")
+        _ = await first.value
+        clock.advance(1)
+        XCTAssertFalse(gate.answer(true))
+        gate.withdraw()
+        _ = await second.value
     }
 }
 

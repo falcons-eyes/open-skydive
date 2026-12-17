@@ -84,6 +84,10 @@ final class FloatingBarController {
     /// The frame last asked for, so an unchanged layout doesn't restart an animation.
     private var targetFrame: CGRect?
     private var resizeScheduled = false
+    /// Frame animations started and not yet completed.
+    private var framesInFlight = 0
+    /// Waiting for the frame to stop moving (`afterFrameSettles`).
+    private var settleWaiters: [() -> Void] = []
     nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
 
     /// Called when the panel loses key status while the user was editing (they clicked elsewhere),
@@ -167,7 +171,26 @@ final class FloatingBarController {
             guard let self else { return }
             resizeScheduled = false
             layout(animated: true)
+            flushSettleWaitersIfIdle()
         }
+    }
+
+    /// Runs `body` once the panel's frame has stopped moving: after the next resize pass and the
+    /// frame animation it starts (if any) complete. Content that changes size again later moves
+    /// the panel after `body` ran.
+    func afterFrameSettles(_ body: @escaping () -> Void) {
+        settleWaiters.append(body)
+        contentSizeChanged()
+    }
+
+    /// No resize is pending and no frame animation is running.
+    var isFrameSettled: Bool { framesInFlight == 0 && !resizeScheduled }
+
+    private func flushSettleWaitersIfIdle() {
+        guard framesInFlight == 0, !resizeScheduled, !settleWaiters.isEmpty else { return }
+        let waiters = settleWaiters
+        settleWaiters = []
+        waiters.forEach { $0() }
     }
 
     /// The remembered screen if it is still attached, else the main screen.
@@ -185,11 +208,18 @@ final class FloatingBarController {
         let animate = animated && panel.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         // Both paths go through the animator: a zero-duration change also replaces an animation
         // still in flight, which would otherwise keep moving the panel to its old frame.
-        NSAnimationContext.runAnimationGroup { context in
+        framesInFlight += 1
+        NSAnimationContext.runAnimationGroup({ context in
             context.duration = animate ? 0.25 : 0
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             panel.animator().setFrame(frame, display: true)
-        }
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.framesInFlight -= 1
+                self.flushSettleWaitersIfIdle()
+            }
+        })
     }
 }
 

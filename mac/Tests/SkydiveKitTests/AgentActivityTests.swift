@@ -115,10 +115,11 @@ final class AgentActivityTests: XCTestCase {
     func testConfirmWithdrawnLeavesConfirm() {
         var a = AgentActivity()
         a.commandSent("x", at: t0)
-        a.confirmRequested(id: "c1", action: .click("e9"), reason: "보내기", label: { _ in "보내기" })
+        a.confirmRequested(id: "c1", action: .click("e9"), reason: "보내기", detail: "AXButton · e9", label: { _ in "보내기" })
         XCTAssertEqual(a.phase, .confirm)
         XCTAssertEqual(a.confirm?.question, "‘보내기’ 버튼을 누를까요?")
         XCTAssertEqual(a.confirm?.reason, "보내기")
+        XCTAssertEqual(a.confirm?.detail, "AXButton · e9")
         a.apply(.confirmWithdrawn(id: "c1"), at: t0, label: none)
         XCTAssertEqual(a.phase, .acting)
         XCTAssertNil(a.confirm)
@@ -126,13 +127,34 @@ final class AgentActivityTests: XCTestCase {
 
     func testConfirmQuestionWithoutLabel() {
         var a = AgentActivity()
-        a.confirmRequested(id: "c2", action: .key("cmd+q"), reason: "종료", label: none)
+        a.confirmRequested(id: "c2", action: .key("cmd+q"), reason: "종료", detail: "key cmd+q", label: none)
         XCTAssertEqual(a.confirm?.question, "키 cmd+q 할까요?")
+    }
+
+    func testConfirmDetailIsCanonical() {
+        // A click: role and id from the host, never the app's label text.
+        XCTAssertEqual(AgentActivity.confirmDetail(for: .click("e12"), role: "AXButton"), "AXButton · e12")
+        XCTAssertEqual(AgentActivity.confirmDetail(for: .click("e12"), role: nil), "e12")
+        // Typing: the exact text, quoted, so the user can judge what will be typed.
+        XCTAssertEqual(AgentActivity.confirmDetail(for: Action(.typeText(text: "rm -rf ~")), role: nil),
+                       "\"rm -rf ~\"")
+        // Other kinds: the compact description without the irreversible marker.
+        XCTAssertEqual(AgentActivity.confirmDetail(for: Action(.key(keys: "cmd+q"), irreversible: true), role: nil),
+                       "key cmd+q")
+    }
+
+    func testConfirmDetailStoredBesideSpoofableQuestion() {
+        var a = AgentActivity()
+        a.commandSent("x", at: t0)
+        a.confirmRequested(id: "c4", action: .click("e5"), reason: "r", detail: "AXLink · e5",
+                           label: { _ in "취소" })
+        XCTAssertEqual(a.confirm?.question, "‘취소’ 버튼을 누를까요?")
+        XCTAssertEqual(a.confirm?.detail, "AXLink · e5")
     }
 
     func testConfirmEndedReturnsToActing() {
         var a = AgentActivity()
-        a.confirmRequested(id: "c3", action: .click("e1"), reason: "r", label: none)
+        a.confirmRequested(id: "c3", action: .click("e1"), reason: "r", detail: "e1", label: none)
         a.confirmEnded()
         XCTAssertEqual(a.phase, .acting)
         XCTAssertNil(a.confirm)

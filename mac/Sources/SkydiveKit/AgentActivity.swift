@@ -19,11 +19,15 @@ public struct ActivityStep: Equatable, Sendable, Identifiable {
 /// A gated action waiting for the user's yes or no.
 public struct PendingConfirm: Equatable, Sendable {
     public let id: String
+    /// Reads naturally, but may quote the target app's own label text: not trusted.
     public let question: String
     public let reason: String
+    /// What will actually run, written by the host (`AgentActivity.confirmDetail`), never from
+    /// the app's label text: the click target's role and id, or the exact text to type.
+    public let detail: String
 
-    public init(id: String, question: String, reason: String) {
-        self.id = id; self.question = question; self.reason = reason
+    public init(id: String, question: String, reason: String, detail: String) {
+        self.id = id; self.question = question; self.reason = reason; self.detail = detail
     }
 }
 
@@ -135,14 +139,17 @@ public struct AgentActivity: Equatable, Sendable {
         }
     }
 
-    public mutating func confirmRequested(id: String, action: Action, reason: String, label: (String) -> String?) {
+    /// `detail` is the canonical description from `confirmDetail(for:role:)`, shown under the
+    /// question so an app-supplied label cannot be the only thing the user judges.
+    public mutating func confirmRequested(id: String, action: Action, reason: String, detail: String,
+                                          label: (String) -> String?) {
         let question: String
         if case .click(let target) = action.kind, let text = label(target) {
             question = "‘\(Self.clip(text, 40))’ 버튼을 누를까요?"
         } else {
             question = "\(Self.title(for: action, label: label)) 할까요?"
         }
-        confirm = PendingConfirm(id: id, question: question, reason: reason)
+        confirm = PendingConfirm(id: id, question: question, reason: reason, detail: detail)
         line = question
         phase = .confirm
     }
@@ -171,6 +178,24 @@ public struct AgentActivity: Equatable, Sendable {
         phase = .idle
         coveredByBar = false
         fix = nil
+    }
+
+    /// The host's own description of a gated action, for the confirm prompt. A click: the
+    /// target's AX role and id ("AXButton · e12"), or just the id without a role. Typing: the exact
+    /// text, quoted (the user must judge it; the bar line and the step list never show it). Other
+    /// kinds: `compactDescription` without the " [irreversible]" marker.
+    public static func confirmDetail(for action: Action, role: String?) -> String {
+        switch action.kind {
+        case .click(let target):
+            if let role, !role.isEmpty { return "\(role) · \(target)" }
+            return target
+        case .typeText(let text):
+            return "\"\(text)\""
+        default:
+            let s = action.compactDescription
+            let marker = " [irreversible]"
+            return s.hasSuffix(marker) ? String(s.dropLast(marker.count)) : s
+        }
     }
 
     public static func title(for action: Action, label: (String) -> String?) -> String {

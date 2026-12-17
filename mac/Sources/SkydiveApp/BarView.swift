@@ -179,15 +179,18 @@ struct BarView: View {
         switch face {
         case .idle: return "말하려면 ⌥Space"
         case .listening: return activity.transcript.isEmpty ? "듣고 있어요" : activity.transcript
-        case .confirm: return activity.confirm?.question ?? activity.line
+        case .confirm:
+            // The question may quote the app's own label; the host's detail follows it.
+            guard let confirm = activity.confirm else { return activity.line }
+            return confirm.detail.isEmpty ? confirm.question : "\(confirm.question) \(confirm.detail)"
         default: return activity.line.isEmpty ? "Open Skydive" : activity.line
         }
     }
 
     private func announceConfirm() {
-        guard let question = activity.confirm?.question else { return }
+        guard activity.confirm != nil else { return }
         NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested,
-                             userInfo: [.announcement: question,
+                             userInfo: [.announcement: accessibilityLine,
                                         .priority: NSAccessibilityPriorityLevel.high.rawValue])
     }
 }

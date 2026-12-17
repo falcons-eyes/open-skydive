@@ -81,6 +81,8 @@ final class HUDModel: ObservableObject {
     private let gate = ConfirmGate()
     /// The id of the confirm request the pump just reported, for its handler (which gets no id).
     private let confirmIds = PendingConfirmId()
+    /// The prompt the bar shows (set when it went up), for the safety net in `activityChanged`.
+    private var shownConfirmId: String?
     /// The pending fade from done / paused / error back to idle.
     private var expiry: Task<Void, Never>?
     private var expiryPhase: BarPhase = .idle
@@ -284,11 +286,16 @@ final class HUDModel: ObservableObject {
     }
 
     /// ⌥Space, the mic button, or a click on the idle / listening bar. Shows the bar if hidden.
+    /// Does nothing while a confirm is open: only its two buttons react then.
     func toggleListening() {
+        guard activity.phase != .confirm else { return }
         if listening { voice.stop(); return }
         barHidden = false
         Task {
-            guard await ensureVoice() else {
+            let ready = await ensureVoice()
+            // A confirm may have opened while authorization was checked.
+            guard activity.phase != .confirm else { return }
+            guard ready else {
                 activity.fail("마이크나 음성 인식을 쓸 수 없어요")
                 return
             }
@@ -469,20 +476,25 @@ final class HUDModel: ObservableObject {
         let confirm: LiveSession.ConfirmHandler = { [weak self] action, reason in
             // The pump reports the request, with its id, right before it calls this handler.
             guard let id = confirmIds.take() else { return false }
-            // Off the main actor: reading a label is an AX call into the target app.
+            // Off the main actor: reading a label or role is an AX call into the target app.
             let labels = Self.labels(for: action, desktop: desktop)
+            let detail = AgentActivity.confirmDetail(for: action, role: Self.role(for: action, desktop: desktop))
             let model = self
+            // Withdrawn while the labels were read: never open (opening would resolve any other
+            // prompt that is open).
+            guard !Task.isCancelled else { return false }
             // The session cancels this task when it withdraws the request; the gate ignores task
-            // cancellation, so close the prompt here, including when it was withdrawn before it opened.
+            // cancellation, so close this prompt (and only this one) here, including when it was
+            // withdrawn just before it opened.
             let approved = await withTaskCancellationHandler {
                 await gate.ask(id: id) {
-                    if Task.isCancelled { gate.withdraw(); return }
+                    if Task.isCancelled { gate.withdraw(id: id); return }
                     Task { @MainActor in
-                        model?.confirmOpened(id: id, action: action, reason: reason, labels: labels)
+                        model?.confirmOpened(id: id, action: action, reason: reason, detail: detail, labels: labels)
                     }
                 }
             } onCancel: {
-                gate.withdraw()
+                gate.withdraw(id: id)
             }
             await MainActor.run { model?.confirmResolved(id: id) }
             return approved
@@ -510,6 +522,12 @@ final class HUDModel: ObservableObject {
         return [target: label]
     }
 
+    /// The click target's AX role, for the confirm prompt's canonical detail. Off the main actor.
+    nonisolated private static func role(for action: Action, desktop: AXDesktop) -> String? {
+        guard case .click(let target) = action.kind else { return nil }
+        return desktop.role(forId: target)
+    }
+
     nonisolated private static func labels(for ev: LiveEvent, desktop: AXDesktop) -> [String: String] {
         guard case .actionExecuted(_, _, let action, _, _, _) = ev else { return [:] }
         return labels(for: action, desktop: desktop)
@@ -521,14 +539,19 @@ final class HUDModel: ObservableObject {
         case .confirmRequested(let id, _, _):
             // Synchronously before the session calls the confirm handler, which takes it.
             confirmIds.set(id)
-        case .confirmWithdrawn, .agentExited:
+        case .confirmWithdrawn(let id):
+            gate.withdraw(id: id)
+        case .agentExited:
             gate.withdraw()
         default:
             break
         }
         let labels = Self.labels(for: ev, desktop: desktop)
         let at = Date()
-        Task { @MainActor in self.activity.apply(ev, at: at, label: { labels[$0] }) }
+        Task { @MainActor in
+            self.activity.apply(ev, at: at, label: { labels[$0] })
+            if case .confirmWithdrawn = ev { self.resumeListeningFace() }
+        }
 
         switch ev {
         case .state(let s):
@@ -694,9 +717,10 @@ final class HUDModel: ObservableObject {
 
     /// Allow / Deny in the bar. Allow is ignored during the gate's arming delay.
     func answerConfirm(_ approved: Bool) {
-        guard let id = activity.confirm?.id, gate.openId == id, gate.answer(approved) else { return }
+        guard let id = activity.confirm?.id, gate.answer(id: id, approved) else { return }
         append("confirm \(id): \(approved ? "allowed" : "denied") in the bar")
         activity.confirmEnded()
+        resumeListeningFace()
     }
 
     func openFix(_ link: FixLink) {
@@ -707,13 +731,36 @@ final class HUDModel: ObservableObject {
 
     /// The gate opened a prompt: show it on the bar (even if the user hid the bar) with a sound
     /// and a haptic tap.
-    private func confirmOpened(id: String, action: Action, reason: String, labels: [String: String]) {
+    private func confirmOpened(id: String, action: Action, reason: String, detail: String,
+                               labels: [String: String]) {
         guard gate.openId == id else { return }  // withdrawn while this hop was queued
-        activity.confirmRequested(id: id, action: action, reason: reason, label: { labels[$0] })
+        activity.confirmRequested(id: id, action: action, reason: reason, detail: detail, label: { labels[$0] })
+        shownConfirmId = id
         barHidden = false
         NSSound(named: "Funk")?.play()
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         append("confirm \(id): \(Self.loggable(action)) — asking in the bar (\(reason))")
+        // Allow arms only once the prompt is on screen and still (`ConfirmGate.markShown`).
+        let opened = Date()
+        bar?.afterFrameSettles { [weak self] in self?.markConfirmShown(id: id, openedAt: opened) }
+    }
+
+    /// The panel's frame stopped moving with the prompt up. Also waits out the face's own morph
+    /// into the confirm state (the 0.35 s bar spring, or the 0.2 s crossfade with Reduce Motion),
+    /// then starts the gate's arming clock.
+    private func markConfirmShown(id: String, openedAt: Date) {
+        let morph: TimeInterval = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.2 : 0.35
+        let remaining = morph - Date().timeIntervalSince(openedAt)
+        Task { @MainActor [weak self] in
+            if remaining > 0 { try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) }
+            guard let self, shownConfirmId == id, activity.phase == .confirm, let bar, bar.isVisible else { return }
+            // The content resized again meanwhile: wait for that move to finish too.
+            guard bar.isFrameSettled else {
+                bar.afterFrameSettles { [weak self] in self?.markConfirmShown(id: id, openedAt: openedAt) }
+                return
+            }
+            gate.markShown(id: id)
+        }
     }
 
     /// The prompt resolved (answered, withdrawn or replaced). Leaves the bar alone if it already
@@ -721,6 +768,15 @@ final class HUDModel: ObservableObject {
     private func confirmResolved(id: String) {
         guard activity.phase == .confirm, activity.confirm?.id == id else { return }
         activity.confirmEnded()
+        resumeListeningFace()
+    }
+
+    /// A confirm that opened while the mic was on has ended: show listening again rather than
+    /// acting with the mic still running.
+    private func resumeListeningFace() {
+        guard listening, activity.phase == .acting else { return }
+        activity.startListening()
+        activity.heard(heard)
     }
 
     /// The panel lost key while the user was editing: they clicked elsewhere, which collapses it.
@@ -730,6 +786,12 @@ final class HUDModel: ObservableObject {
     }
 
     private func activityChanged() {
+        // Safety net: a prompt that left the bar without an answer (an error, a reset, a pause
+        // replaced it) must not keep the agent waiting with no Allow/Deny on screen.
+        if let shown = shownConfirmId, activity.phase != .confirm || activity.confirm?.id != shown {
+            shownConfirmId = nil
+            gate.withdraw(id: shown)
+        }
         scheduleExpiry()
         updateBar()
     }
