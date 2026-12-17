@@ -78,6 +78,39 @@ const SAFE_KEYS: &[&str] = &[
     "cmd+right", "cmd+up", "cmd+down", "cmd+=", "cmd+-", "cmd+0", "cmd+w",
 ];
 
+/// Extra words that make a menu item worth asking about (menus quit apps, close and revert
+/// documents, and log out, often with no shortcut). Lower-case; English on word boundaries.
+const RISKY_MENU_WORDS: &[&str] = &[
+    "quit", "close", "revert", "log out", "restart", "shut down", "force", "empty", "discard",
+    "종료", "닫기", "되돌리기", "로그아웃", "재시동", "시스템 종료", "비우기",
+];
+
+fn find_menu_word(s: &str) -> Option<&'static str> {
+    let lower = s.to_lowercase();
+    RISKY_MENU_WORDS.iter().copied().find(|k| {
+        if k.is_ascii() {
+            lower.match_indices(k).any(|(i, _)| {
+                let before = lower[..i].chars().next_back();
+                let after = lower[i + k.len()..].chars().next();
+                !before.is_some_and(|c| c.is_alphanumeric()) && !after.is_some_and(|c| c.is_alphanumeric())
+            })
+        } else {
+            lower.contains(k)
+        }
+    })
+}
+
+/// Whether pressing `keys` needs the user's OK.
+fn key_needs_confirm(keys: &str) -> bool {
+    let k = normalise_keys(keys);
+    // A single character, with or without shift, is just typing (Blender's g, x, shift+a).
+    let single = |c: &str| c.chars().count() == 1;
+    let shifted = k.strip_prefix("shift+").is_some_and(single);
+    // Keypad keys alone only enter digits or change a 3D view (Blender's numpad1/3/7).
+    let keypad = k.starts_with("numpad") && !k.contains('+') || k == "numpad+";
+    !(SAFE_KEYS.contains(&k.as_str()) || (!k.contains('+') && single(&k)) || shifted || keypad)
+}
+
 fn normalise_keys(keys: &str) -> String {
     keys.to_lowercase().replace(' ', "")
 }
@@ -109,13 +142,23 @@ pub fn check(action: &Action, ui: &[Element]) -> Option<String> {
             let Some(el) = ui.iter().find(|e| &e.id == target) else {
                 return Some(format!("{target} is not on the current screen"));
             };
-            find_keyword(&el.label).map(|k| {
-                format!(
+            if let Some(k) = find_keyword(&el.label) {
+                return Some(format!(
                     "clicking {} \"{}\" looks irreversible (keyword \"{k}\")",
                     el.role,
                     short(&el.label)
-                )
-            })
+                ));
+            }
+            if el.role == "menuitem" {
+                // A menu item does what its shortcut does: no way around the key gate.
+                if let Some(keys) = el.value.as_deref().filter(|k| key_needs_confirm(k)) {
+                    return Some(format!("menu item \"{}\" ({}) may do something irreversible", short(&el.label), short(keys)));
+                }
+                if let Some(k) = find_menu_word(&el.label) {
+                    return Some(format!("menu item \"{}\" looks irreversible (\"{k}\")", short(&el.label)));
+                }
+            }
+            None
         }
         ActionKind::Type { text } => {
             let body = text.strip_suffix('\n').unwrap_or(text);
@@ -130,19 +173,8 @@ pub fn check(action: &Action, ui: &[Element]) -> Option<String> {
                 None
             }
         }
-        ActionKind::Key { keys } => {
-            let k = normalise_keys(keys);
-            // A single character, with or without shift, is just typing (Blender's g, x, shift+a).
-            let single = |c: &str| c.chars().count() == 1;
-            let shifted = k.strip_prefix("shift+").is_some_and(single);
-            // Keypad keys alone only enter digits or change a 3D view (Blender's numpad1/3/7).
-            let keypad = k.starts_with("numpad") && !k.contains('+') || k == "numpad+";
-            if SAFE_KEYS.contains(&k.as_str()) || (!k.contains('+') && single(&k)) || shifted || keypad {
-                None
-            } else {
-                Some(format!("key combo {} may do something irreversible", short(keys)))
-            }
-        }
+        ActionKind::Key { keys } => key_needs_confirm(keys)
+            .then(|| format!("key combo {} may do something irreversible", short(keys))),
         ActionKind::OpenApp { name } => {
             let n = name.to_lowercase();
             SENSITIVE_APPS
@@ -217,6 +249,29 @@ mod tests {
         assert!(check(&open("Keychain Access"), &ui).is_some());
         assert!(check(&open("Google Chrome"), &ui).is_none());
         assert!(check(&open("Notes"), &ui).is_none());
+    }
+
+    #[test]
+    fn menu_items_cannot_get_around_the_key_gate() {
+        let ui = vec![
+            Element::new("m1", "menuitem", "Make Plain Text", Some("cmd+shift+t")),
+            Element::new("m2", "menuitem", "New", Some("cmd+n")),
+            Element::new("m3", "menuitem", "Make Layout Vertical", None),
+            Element::new("m4", "menuitem", "Close All", None),
+            Element::new("m5", "menuitem", "Quit TextEdit", Some("cmd+q")),
+            Element::new("m6", "menuitem", "TextEdit 종료", None),
+            Element::new("m7", "menuitem", "Revert To", None),
+            Element::new("m8", "menuitem", "Closed Captions", None),
+            Element::new("b1", "button", "Close", None),
+        ];
+        assert!(check(&click("m1"), &ui).unwrap().contains("cmd+shift+t"));
+        assert!(check(&click("m2"), &ui).is_none(), "a safe shortcut stays safe from the menu");
+        assert!(check(&click("m3"), &ui).is_none());
+        for id in ["m4", "m5", "m6", "m7"] {
+            assert!(check(&click(id), &ui).is_some(), "{id}");
+        }
+        assert!(check(&click("m8"), &ui).is_none(), "Closed is not close");
+        assert!(check(&click("b1"), &ui).is_none(), "menu words apply to menu items only");
     }
 
     #[test]

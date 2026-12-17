@@ -773,6 +773,8 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     /// "AXButton" -> "button", "AXTextField" -> "textfield".
     // MARK: Menu bar
 
+    static let servicesTitles: Set<String> = ["Services", "서비스"]
+
     /// At most this many items of open menus are listed.
     static let maxMenuItems = 60
 
@@ -787,7 +789,9 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             guard let title = stringAttr(item, "AXTitle"), !title.isEmpty else { continue }
             let f = frame(of: item)
             out.append((Element(id: "", role: "menubaritem", label: title, frame: f.map(rounded)), item, f))
-            if boolAttr(item, "AXSelected") == true, let menu = children(item)?.first {
+            // The application menu (the app's own name) holds Quit, Hide, Log Out and Services:
+            // its title is listed, its items never are.
+            if i > 1, boolAttr(item, "AXSelected") == true, let menu = children(item)?.first {
                 appendMenuItems(of: menu, depth: 0, listed: &listed, into: &out)
             }
         }
@@ -799,6 +803,8 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         for item in children(menu) ?? [] {
             guard listed < maxMenuItems else { return }
             guard let title = stringAttr(item, "AXTitle"), !title.isEmpty else { continue } // separator
+            // Services run other apps on the selection.
+            guard !servicesTitles.contains(title) else { continue }
             let keys = shortcut(char: stringAttr(item, "AXMenuItemCmdChar"),
                                 modifiers: numberAttr(item, "AXMenuItemCmdModifiers"))
             let f = frame(of: item)
