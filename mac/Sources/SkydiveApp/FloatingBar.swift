@@ -135,9 +135,16 @@ final class FloatingBarController {
     /// the target app so it gets the key window back. Safe to call repeatedly, and also after the
     /// panel already lost key (`onLostKey`): it still takes focus from the field.
     func endEditing() {
+        // Cleared first, so the resign below isn't reported through `onLostKey`.
         panel.allowsKey = false
         panel.makeFirstResponder(nil)
-        if panel.isKeyWindow { panel.resignKey() }
+        // Calling `resignKey()` only updates AppKit's bookkeeping; the window server keeps routing
+        // keys to the panel. Ordering it out makes the window server pick a new key window, and the
+        // panel, unable to become key now, comes back as a plain floating window.
+        if panel.isKeyWindow, panel.isVisible {
+            panel.orderOut(nil)
+            panel.orderFrontRegardless()
+        }
     }
 
     /// Pins the bar to `placement` on `screen` (nil keeps the current screen, else `NSScreen.main`).
