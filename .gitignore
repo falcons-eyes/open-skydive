@@ -26,3 +26,7 @@ id_ed25519*
 wg*.conf
 *.sqlite
 *.nsys-rep
+
+# local agent workspaces
+.superpowers/
+.claude/worktrees/
