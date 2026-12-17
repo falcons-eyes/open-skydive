@@ -182,7 +182,9 @@ struct BarView: View {
         case .confirm:
             // The question may quote the app's own label; the host's detail follows it.
             guard let confirm = activity.confirm else { return activity.line }
-            return confirm.detail.isEmpty ? confirm.question : "\(confirm.question) \(confirm.detail)"
+            // Typing reads "글자 입력 (N자)", never the text itself.
+            let detail = AgentActivity.displaySafe(confirm.spokenDetail, max: .max)
+            return detail.isEmpty ? confirm.question : "\(confirm.question) \(detail)"
         default: return activity.line.isEmpty ? "Open Skydive" : activity.line
         }
     }

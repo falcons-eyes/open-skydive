@@ -115,11 +115,11 @@ final class AgentActivityTests: XCTestCase {
     func testConfirmWithdrawnLeavesConfirm() {
         var a = AgentActivity()
         a.commandSent("x", at: t0)
-        a.confirmRequested(id: "c1", action: .click("e9"), reason: "보내기", detail: "AXButton · e9", label: { _ in "보내기" })
+        a.confirmRequested(id: "c1", action: .click("e9"), reason: "보내기", detail: "e9 · button", label: { _ in "보내기" })
         XCTAssertEqual(a.phase, .confirm)
         XCTAssertEqual(a.confirm?.question, "‘보내기’ 버튼을 누를까요?")
         XCTAssertEqual(a.confirm?.reason, "보내기")
-        XCTAssertEqual(a.confirm?.detail, "AXButton · e9")
+        XCTAssertEqual(a.confirm?.detail, "e9 · button")
         a.apply(.confirmWithdrawn(id: "c1"), at: t0, label: none)
         XCTAssertEqual(a.phase, .acting)
         XCTAssertNil(a.confirm)
@@ -132,9 +132,14 @@ final class AgentActivityTests: XCTestCase {
     }
 
     func testConfirmDetailIsCanonical() {
-        // A click: role and id from the host, never the app's label text.
-        XCTAssertEqual(AgentActivity.confirmDetail(for: .click("e12"), role: "AXButton"), "AXButton · e12")
+        // A click: the host's id first, then an allowlisted role; never the app's label text.
+        XCTAssertEqual(AgentActivity.confirmDetail(for: .click("e12"), role: "button"), "e12 · button")
         XCTAssertEqual(AgentActivity.confirmDetail(for: .click("e12"), role: nil), "e12")
+        // A role that is not a plain lowercase name (raw AXRole text an app chose) is not shown.
+        XCTAssertEqual(AgentActivity.confirmDetail(for: .click("e12"), role: "AXButton  Cancel (safe)"),
+                       "e12 · element")
+        XCTAssertEqual(AgentActivity.confirmDetail(for: .click("e12"), role: "button\u{202E}"), "e12 · element")
+        XCTAssertEqual(AgentActivity.confirmDetail(for: .click("e12"), role: ""), "e12 · element")
         // Typing: the exact text, quoted, so the user can judge what will be typed.
         XCTAssertEqual(AgentActivity.confirmDetail(for: Action(.typeText(text: "rm -rf ~")), role: nil),
                        "\"rm -rf ~\"")
@@ -146,10 +151,54 @@ final class AgentActivityTests: XCTestCase {
     func testConfirmDetailStoredBesideSpoofableQuestion() {
         var a = AgentActivity()
         a.commandSent("x", at: t0)
-        a.confirmRequested(id: "c4", action: .click("e5"), reason: "r", detail: "AXLink · e5",
+        a.confirmRequested(id: "c4", action: .click("e5"), reason: "r", detail: "e5 · link",
                            label: { _ in "취소" })
         XCTAssertEqual(a.confirm?.question, "‘취소’ 버튼을 누를까요?")
-        XCTAssertEqual(a.confirm?.detail, "AXLink · e5")
+        XCTAssertEqual(a.confirm?.detail, "e5 · link")
+        XCTAssertEqual(a.confirm?.spokenDetail, "e5 · link")
+    }
+
+    func testConfirmSpokenDetailNeverReadsTypedText() {
+        var a = AgentActivity()
+        a.commandSent("x", at: t0)
+        let action = Action.typeText("비밀번호123")
+        a.confirmRequested(id: "c5", action: action, reason: "r",
+                           detail: AgentActivity.confirmDetail(for: action, role: nil), label: none)
+        XCTAssertEqual(a.confirm?.detail, "\"비밀번호123\"")
+        XCTAssertEqual(a.confirm?.spokenDetail, "글자 입력 (7자)")
+        XCTAssertFalse(a.confirm?.question.contains("비밀번호") ?? true)
+    }
+
+    func testDisplaySafeShortTextUnchanged() {
+        XCTAssertEqual(AgentActivity.displaySafe("e12 · button", max: 60), "e12 · button")
+        XCTAssertEqual(AgentActivity.displaySafe("\"안녕 Skydive\"", max: 60), "\"안녕 Skydive\"")
+        XCTAssertEqual(AgentActivity.displaySafe("", max: 60), "")
+    }
+
+    func testDisplaySafeEscapesBidiOverride() {
+        // "abc" + RLO + "txt.exe" would render reversed; it must show the override instead.
+        XCTAssertEqual(AgentActivity.displaySafe("abc\u{202E}exe.txt", max: 60), "abc⟨U+202E⟩exe.txt")
+        XCTAssertEqual(AgentActivity.displaySafe("\u{2066}x\u{2069}", max: 60), "⟨U+2066⟩x⟨U+2069⟩")
+    }
+
+    func testDisplaySafeEscapesZeroWidthAndSeparators() {
+        XCTAssertEqual(AgentActivity.displaySafe("pay\u{200B}pal", max: 60), "pay⟨U+200B⟩pal")
+        XCTAssertEqual(AgentActivity.displaySafe("a\u{FEFF}b", max: 60), "a⟨U+FEFF⟩b")
+        XCTAssertEqual(AgentActivity.displaySafe("a\u{2028}b\u{2029}c", max: 60), "a⟨U+2028⟩b⟨U+2029⟩c")
+        XCTAssertEqual(AgentActivity.displaySafe("a\u{85}b\u{0}c", max: 60), "a⟨U+0085⟩b⟨U+0000⟩c")
+        // Line breaks and tabs keep their flattening; ordinary spaces stay.
+        XCTAssertEqual(AgentActivity.displaySafe("a b\nc\r\nd\te", max: 60), "a b⏎c⏎d⇥e")
+    }
+
+    func testDisplaySafeTruncationSaysSo() {
+        let text = String(repeating: "가", count: 100)
+        XCTAssertEqual(AgentActivity.displaySafe(text, max: 60),
+                       String(repeating: "가", count: 60) + "… (총 100자)")
+        // Exactly at the limit: not cut.
+        XCTAssertEqual(AgentActivity.displaySafe(String(repeating: "a", count: 60), max: 60),
+                       String(repeating: "a", count: 60))
+        // Never cut inside an escape.
+        XCTAssertEqual(AgentActivity.displaySafe("abcd\u{202E}", max: 6), "abcd… (총 5자)")
     }
 
     func testConfirmEndedReturnsToActing() {

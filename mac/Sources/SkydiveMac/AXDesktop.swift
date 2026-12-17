@@ -523,11 +523,22 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         return label.isEmpty ? nil : label
     }
 
-    /// The raw AX role ("AXButton") of an element of the latest observation, or nil. An AX call
-    /// into the target app: keep it off the main thread.
+    /// The role of an element of the latest observation for the confirm prompt: its compact role
+    /// ("button") if on `displayRoles`, else `AgentActivity.unknownRole`; nil if no such element.
+    /// Never the raw AXRole, which an app can set to any text. An AX call into the target app:
+    /// keep it off the main thread.
     public func role(forId id: String) -> String? {
         guard let el = element(id) else { return nil }
-        return Self.stringAttr(el, "AXRole")
+        return Self.displayRole(Self.stringAttr(el, "AXRole") ?? "")
+    }
+
+    /// Roles the confirm prompt may name: the ones observation acts on or labels, plus text and
+    /// images.
+    static let displayRoles: Set<String> = actionableRoles.union(textBearingRoles).union(["statictext", "image"])
+
+    static func displayRole(_ raw: String) -> String {
+        let role = compactRole(raw)
+        return displayRoles.contains(role) ? role : AgentActivity.unknownRole
     }
 
     /// True when the topmost window at `p` is one of our own (the floating bar).

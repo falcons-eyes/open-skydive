@@ -88,6 +88,14 @@ final class FloatingBarController {
     private var framesInFlight = 0
     /// Waiting for the frame to stop moving (`afterFrameSettles`).
     private var settleWaiters: [() -> Void] = []
+    /// Flushes the waiters after at most a second even if an animation completion never comes.
+    private var settleFallback: Task<Void, Never>?
+    /// Settle waits never last longer than this.
+    static let settleTimeout: UInt64 = 1_000_000_000
+
+    /// Called when the panel is given a new frame (a move, a resize, another screen), before the
+    /// move animates.
+    var onFrameChange: (() -> Void)?
     nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
 
     /// Called when the panel loses key status while the user was editing (they clicked elsewhere),
@@ -178,16 +186,34 @@ final class FloatingBarController {
     /// Runs `body` once the panel's frame has stopped moving: after the next resize pass and the
     /// frame animation it starts (if any) complete. Content that changes size again later moves
     /// the panel after `body` ran.
+    /// Waiters run after at most `settleTimeout` regardless.
     func afterFrameSettles(_ body: @escaping () -> Void) {
         settleWaiters.append(body)
         contentSizeChanged()
+        guard settleFallback == nil else { return }
+        settleFallback = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.settleTimeout)
+            guard !Task.isCancelled, let self else { return }
+            settleFallback = nil
+            // A completion that never came must not block every later wait: animations here
+            // last 0.25 s, so nothing is still in flight after a second.
+            framesInFlight = 0
+            flushSettleWaiters()
+        }
     }
 
     /// No resize is pending and no frame animation is running.
     var isFrameSettled: Bool { framesInFlight == 0 && !resizeScheduled }
 
     private func flushSettleWaitersIfIdle() {
-        guard framesInFlight == 0, !resizeScheduled, !settleWaiters.isEmpty else { return }
+        guard framesInFlight == 0, !resizeScheduled else { return }
+        flushSettleWaiters()
+    }
+
+    private func flushSettleWaiters() {
+        guard !settleWaiters.isEmpty else { return }
+        settleFallback?.cancel()
+        settleFallback = nil
         let waiters = settleWaiters
         settleWaiters = []
         waiters.forEach { $0() }
@@ -205,6 +231,7 @@ final class FloatingBarController {
                                          placement: placement, margin: BarView.outerMargin)
         guard frame != targetFrame else { return }
         targetFrame = frame
+        onFrameChange?()
         let animate = animated && panel.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         // Both paths go through the animator: a zero-duration change also replaces an animation
         // still in flight, which would otherwise keep moving the panel to its old frame.
@@ -216,7 +243,7 @@ final class FloatingBarController {
         }, completionHandler: { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.framesInFlight -= 1
+                self.framesInFlight = max(0, self.framesInFlight - 1)
                 self.flushSettleWaitersIfIdle()
             }
         })

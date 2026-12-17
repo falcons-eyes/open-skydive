@@ -83,6 +83,8 @@ final class HUDModel: ObservableObject {
     private let confirmIds = PendingConfirmId()
     /// The prompt the bar shows (set when it went up), for the safety net in `activityChanged`.
     private var shownConfirmId: String?
+    /// Bumped by every arming sequence, so only the latest one marks the prompt shown.
+    private var armGeneration = 0
     /// The pending fade from done / paused / error back to idle.
     private var expiry: Task<Void, Never>?
     private var expiryPhase: BarPhase = .idle
@@ -183,6 +185,7 @@ final class HUDModel: ObservableObject {
         append("open-skydive \(Bundle.main.bundleIdentifier ?? "(no bundle)") — live mode")
         let bar = FloatingBarController(rootView: BarRoot(model: self))
         bar.onLostKey = { [weak self] in self?.barLostKey() }
+        bar.onFrameChange = { [weak self] in self?.barFrameChanged() }
         self.bar = bar
         refreshTargetScreen()
         updateBar()
@@ -741,22 +744,42 @@ final class HUDModel: ObservableObject {
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         append("confirm \(id): \(Self.loggable(action)) — asking in the bar (\(reason))")
         // Allow arms only once the prompt is on screen and still (`ConfirmGate.markShown`).
-        let opened = Date()
-        bar?.afterFrameSettles { [weak self] in self?.markConfirmShown(id: id, openedAt: opened) }
+        armConfirm(id: id)
+    }
+
+    /// The panel got a new frame. With a prompt up, Allow is disarmed until the move settles.
+    private func barFrameChanged() {
+        guard let id = shownConfirmId, activity.phase == .confirm else { return }
+        gate.markMoved(id: id)
+        armConfirm(id: id)
+    }
+
+    /// Waits for the panel to stop moving, then starts the gate's arming clock for `id`. A later
+    /// call supersedes an earlier one.
+    private func armConfirm(id: String) {
+        armGeneration += 1
+        let generation = armGeneration
+        let start = Date()
+        bar?.afterFrameSettles { [weak self] in
+            self?.markConfirmShown(id: id, since: start, generation: generation)
+        }
     }
 
     /// The panel's frame stopped moving with the prompt up. Also waits out the face's own morph
-    /// into the confirm state (the 0.35 s bar spring, or the 0.2 s crossfade with Reduce Motion),
-    /// then starts the gate's arming clock.
-    private func markConfirmShown(id: String, openedAt: Date) {
+    /// (the 0.35 s bar spring, or the 0.2 s crossfade with Reduce Motion) since the prompt opened
+    /// or moved, then starts the gate's arming clock.
+    private func markConfirmShown(id: String, since start: Date, generation: Int) {
         let morph: TimeInterval = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.2 : 0.35
-        let remaining = morph - Date().timeIntervalSince(openedAt)
+        let remaining = morph - Date().timeIntervalSince(start)
         Task { @MainActor [weak self] in
             if remaining > 0 { try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) }
-            guard let self, shownConfirmId == id, activity.phase == .confirm, let bar, bar.isVisible else { return }
+            guard let self, generation == armGeneration, shownConfirmId == id, activity.phase == .confirm,
+                  let bar, bar.isVisible else { return }
             // The content resized again meanwhile: wait for that move to finish too.
             guard bar.isFrameSettled else {
-                bar.afterFrameSettles { [weak self] in self?.markConfirmShown(id: id, openedAt: openedAt) }
+                bar.afterFrameSettles { [weak self] in
+                    self?.markConfirmShown(id: id, since: start, generation: generation)
+                }
                 return
             }
             gate.markShown(id: id)

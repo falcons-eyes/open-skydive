@@ -113,9 +113,12 @@ struct ConfirmFace: View {
                     // What will actually run, from the host (role and id, or the exact text to
                     // type): the question above may quote the app's own label.
                     if let detail = activity.confirm?.detail, !detail.isEmpty {
-                        Text(BarFormat.oneLine(detail, max: BarFormat.confirmDetailLength))
+                        Text(AgentActivity.displaySafe(detail, max: BarFormat.confirmDetailLength))
                             .font(.barSecondary.monospaced()).foregroundStyle(.secondary).lineLimit(1)
-                            .help(detail)
+                            // Shrink before cutting; if it must cut, keep both the start and the
+                            // "(총 N자)" end in view.
+                            .minimumScaleFactor(0.6).truncationMode(.middle)
+                            .help(AgentActivity.displaySafe(detail, max: .max))
                     }
                 }
                 Spacer(minLength: 8)
@@ -420,16 +423,6 @@ struct BarIconButtonStyle: ButtonStyle {
 enum BarFormat {
     /// The confirm prompt's detail line is cut here; its tooltip shows all of it.
     static let confirmDetailLength = 60
-
-    /// `text` on one line (line breaks and tabs shown as ⏎ and ⇥), at most `max` characters,
-    /// the last one "…" when cut.
-    static func oneLine(_ text: String, max: Int) -> String {
-        let flat = text.replacingOccurrences(of: "\r\n", with: "⏎")
-            .replacingOccurrences(of: "\n", with: "⏎")
-            .replacingOccurrences(of: "\r", with: "⏎")
-            .replacingOccurrences(of: "\t", with: "⇥")
-        return flat.count <= max ? flat : String(flat.prefix(max - 1)) + "…"
-    }
 
     /// Milliseconds as seconds with `decimals` places ("1.2").
     static func seconds(_ ms: UInt64, decimals: Int) -> String {

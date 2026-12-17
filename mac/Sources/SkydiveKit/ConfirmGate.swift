@@ -45,6 +45,14 @@ public final class ConfirmGate: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// The prompt `id` moved or resized on screen: disarms Allow until `markShown` is called
+    /// again. No-op unless `id` is the open prompt.
+    public func markMoved(id: String) {
+        lock.lock()
+        if currentId == id { shownAt = nil }
+        lock.unlock()
+    }
+
     /// Answers whatever prompt is open. Returns false (and does nothing) if none is open, or if
     /// approving before it was shown or within `armingDelay` of being shown.
     @discardableResult

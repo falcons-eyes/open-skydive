@@ -23,11 +23,16 @@ public struct PendingConfirm: Equatable, Sendable {
     public let question: String
     public let reason: String
     /// What will actually run, written by the host (`AgentActivity.confirmDetail`), never from
-    /// the app's label text: the click target's role and id, or the exact text to type.
+    /// the app's label text: the click target's id and role, or the exact text to type. Show it
+    /// through `AgentActivity.displaySafe`.
     public let detail: String
+    /// What VoiceOver reads for `detail`: the same, except typing reads "글자 입력 (N자)" so
+    /// the text is never spoken aloud.
+    public let spokenDetail: String
 
-    public init(id: String, question: String, reason: String, detail: String) {
+    public init(id: String, question: String, reason: String, detail: String, spokenDetail: String? = nil) {
         self.id = id; self.question = question; self.reason = reason; self.detail = detail
+        self.spokenDetail = spokenDetail ?? detail
     }
 }
 
@@ -149,7 +154,9 @@ public struct AgentActivity: Equatable, Sendable {
         } else {
             question = "\(Self.title(for: action, label: label)) 할까요?"
         }
-        confirm = PendingConfirm(id: id, question: question, reason: reason, detail: detail)
+        let spoken: String
+        if case .typeText = action.kind { spoken = Self.title(for: action, label: label) } else { spoken = detail }
+        confirm = PendingConfirm(id: id, question: question, reason: reason, detail: detail, spokenDetail: spoken)
         line = question
         phase = .confirm
     }
@@ -180,15 +187,21 @@ public struct AgentActivity: Equatable, Sendable {
         fix = nil
     }
 
+    /// Shown for a click target whose role is missing or not a plain allowlisted name.
+    public static let unknownRole = "element"
+
     /// The host's own description of a gated action, for the confirm prompt. A click: the
-    /// target's AX role and id ("AXButton · e12"), or just the id without a role. Typing: the exact
-    /// text, quoted (the user must judge it; the bar line and the step list never show it). Other
-    /// kinds: `compactDescription` without the " [irreversible]" marker.
+    /// target's id first, then its role ("e12 · button"), so the id can never be cut off; `role`
+    /// should already be allowlisted (`AXDesktop.role(forId:)`), and anything but lowercase ASCII
+    /// letters shows as `unknownRole`. Typing: the exact text, quoted (the user must judge it; the
+    /// bar line and the step list never show it). Other kinds: `compactDescription` without the
+    /// " [irreversible]" marker.
     public static func confirmDetail(for action: Action, role: String?) -> String {
         switch action.kind {
         case .click(let target):
-            if let role, !role.isEmpty { return "\(role) · \(target)" }
-            return target
+            guard let role else { return target }
+            let plain = !role.isEmpty && role.unicodeScalars.allSatisfy { ("a"..."z").contains($0) }
+            return "\(target) · \(plain ? role : unknownRole)"
         case .typeText(let text):
             return "\"\(text)\""
         default:
@@ -196,6 +209,40 @@ public struct AgentActivity: Equatable, Sendable {
             let marker = " [irreversible]"
             return s.hasSuffix(marker) ? String(s.dropLast(marker.count)) : s
         }
+    }
+
+    /// `text` made safe to show on one line: line breaks become ⏎ and tabs ⇥; every other control
+    /// or format character (categories Cc, Cf, Zl, Zp, and U+0085: bidi overrides, zero-width
+    /// characters, line/paragraph separators) becomes a visible "⟨U+XXXX⟩", so what is shown is
+    /// what will run. Longer than `max` characters: cut between characters (never inside an
+    /// escape) and ended with "… (총 N자)", N being the original text's character count.
+    public static func displaySafe(_ text: String, max: Int) -> String {
+        var out = ""
+        var shown = 0
+        for ch in text {
+            let unit = visible(ch)
+            if shown + unit.count > max { return out + "… (총 \(text.count)자)" }
+            out += unit
+            shown += unit.count
+        }
+        return out
+    }
+
+    /// One character of `displaySafe`: line breaks and tabs flattened, control and format
+    /// scalars escaped, anything else as is.
+    private static func visible(_ ch: Character) -> String {
+        if ch == "\r\n" || ch == "\n" || ch == "\r" { return "⏎" }
+        if ch == "\t" { return "⇥" }
+        var out = ""
+        for scalar in ch.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator:
+                out += "⟨U+\(String(format: "%04X", scalar.value))⟩"
+            default:
+                out += scalar.value == 0x85 ? "⟨U+0085⟩" : String(scalar)
+            }
+        }
+        return out
     }
 
     public static func title(for action: Action, label: (String) -> String?) -> String {

@@ -165,6 +165,37 @@ final class ConfirmGateTests: XCTestCase {
         XCTAssertTrue(result)
     }
 
+    func testMarkMovedDisarmsUntilShownAgain() async {
+        let (gate, clock) = makeGate()
+        let task = await startAsk(gate, id: "a")
+        gate.markShown(id: "a")
+        clock.advance(1)
+        // Moving another prompt's id changes nothing.
+        gate.markMoved(id: "other")
+        // The panel moved: armed no longer, however long ago it was shown.
+        gate.markMoved(id: "a")
+        clock.advance(5)
+        XCTAssertFalse(gate.answer(id: "a", true))
+        // Shown again after the move: the arming delay counts from there.
+        gate.markShown(id: "a")
+        clock.advance(0.3)
+        XCTAssertFalse(gate.answer(id: "a", true))
+        clock.advance(0.4)
+        XCTAssertTrue(gate.answer(id: "a", true))
+        let result = await task.value
+        XCTAssertTrue(result)
+    }
+
+    func testMarkMovedWithOtherIdKeepsArming() async {
+        let (gate, clock) = makeGate()
+        let task = await startAsk(gate, id: "a")
+        gate.markShown(id: "a")
+        clock.advance(1)
+        gate.markMoved(id: "b")
+        XCTAssertTrue(gate.answer(id: "a", true))
+        _ = await task.value
+    }
+
     func testNewPromptNeedsItsOwnMarkShown() async {
         let (gate, clock) = makeGate()
         let first = await startAsk(gate, id: "one")
