@@ -26,13 +26,16 @@ public enum AgentLocator {
         if let res = Bundle.main.resourceURL {
             candidates.append(res.appendingPathComponent("skydive-agent"))
         }
-        // <repo>/mac/Sources/SkydiveKit/AgentLocator.swift -> <repo>/core/target/...
+        #if DEBUG
+        // <repo>/mac/Sources/SkydiveKit/AgentLocator.swift -> <repo>/core/target/... Debug builds
+        // only: a release binary does not carry the builder's checkout path.
         let repo = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         for profile in ["debug", "release"] {
             candidates.append(repo.appendingPathComponent("core/target/\(profile)/skydive-agent"))
         }
+        #endif
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
         candidates.append(cwd.appendingPathComponent("../core/target/debug/skydive-agent").standardized)
         for c in candidates where fm.isExecutableFile(atPath: c.path) { return c }

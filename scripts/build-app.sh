@@ -8,6 +8,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/dist/Open Skydive.app"
 BUNDLE_ID="dev.falconeyes.openskydive"
 
+# Keep the builder's home and checkout paths out of the Rust binary (panic locations): the app is
+# shared as a download. The Swift side uses #filePath in debug builds only.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~ --remap-path-prefix=$ROOT=."
 echo "== building Rust core (release)"
 (cd "$ROOT/core" && cargo build --release -p skydive-agent --quiet)
 echo "== building Swift app (release)"
