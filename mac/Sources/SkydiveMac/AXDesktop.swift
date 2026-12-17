@@ -483,7 +483,10 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         onPointer?(e)
     }
 
-    static func focusedWindowFrame(pid: pid_t) -> CGRect? {
+    /// The frame of `pid`'s focused (else main) window in global Quartz coordinates (top-left
+    /// origin), or nil. A synchronous AX call into that app: keep it off the main thread if the app
+    /// may hang.
+    public static func focusedWindowFrame(pid: pid_t) -> CGRect? {
         let app = AXUIElementCreateApplication(pid)
         guard let w = elementAttr(app, "AXFocusedWindow") ?? elementAttr(app, "AXMainWindow") else { return nil }
         return frame(of: w)
