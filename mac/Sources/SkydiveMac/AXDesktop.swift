@@ -306,6 +306,14 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         }
 
         let keep = ElementBudget.select(candidates, max: maxElements)
+        // The window's roles decide whether it needs an image: the menu bar's titles are no
+        // sign that the window itself is readable (Blender has a native menu bar).
+        let windowRoles = keep.map { found[$0].element.role }
+        // The menu bar (and an open menu) is outside the window and outside the budget: about a
+        // dozen titles, and only the one menu that is open.
+        var chosen: [(element: Element, ax: AXUIElement, frame: CGRect?, inWeb: Bool)] =
+            keep.map { (found[$0].element, found[$0].ax, found[$0].frame, candidates[$0].inWeb) }
+        chosen += Self.menuElements(axApp).map { ($0.element, $0.ax, $0.frame, false) }
         var elements: [Element] = []
         var map: [String: AXUIElement] = [:]
         var labels: [String: String] = [:]
@@ -318,8 +326,8 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
                 elementById = [:]
                 nextId = 1
             }
-            for i in keep {
-                let ax = found[i].ax
+            for pick in chosen {
+                let ax = pick.ax
                 let id: String
                 if let known = idByElement[ax] {
                     id = known
@@ -330,12 +338,12 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
                     elementById[id] = ax
                 }
                 guard map[id] == nil else { continue } // same element reached twice in the walk
-                var e = found[i].element
+                var e = pick.element
                 e.id = id
                 map[id] = ax
                 if !e.label.isEmpty { labels[id] = e.label }
-                if let f = found[i].frame { frames[id] = f }
-                if candidates[i].inWeb { web.insert(id) }
+                if let f = pick.frame { frames[id] = f }
+                if pick.inWeb { web.insert(id) }
                 elements.append(e)
             }
             if idByElement.count > Self.maxRememberedIds {
@@ -369,8 +377,8 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         }
         if let windowFrame, let watcher { await watcher.follow(frame: windowFrame) }
         var view: CGRect?
-        if vision, let windowFrame, WindowView.wantsImage(roles: elements.map(\.role)),
-           let shot = await WindowView.capture(frame: windowFrame) {
+        if vision, let windowFrame, WindowView.wantsImage(roles: windowRoles),
+           let shot = await WindowView.capture(frame: windowFrame, pid: app.processIdentifier) {
             obs.window = Crop(rect: Self.rounded(shot.frame), jpegB64: shot.jpegB64)
             view = shot.frame
         }
@@ -480,6 +488,13 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
                     Self.click(at: hit.point)
                 }
                 return .success
+            }
+            if let role = Self.stringAttr(el, "AXRole"), role == "AXMenuBarItem" || role == "AXMenuItem" {
+                // Opening a menu starts the app's menu tracking, and the press can stay unanswered
+                // until the menu closes: a short timeout, and "cannot complete" means it opened.
+                _ = AXUIElementSetMessagingTimeout(el, 0.5)
+                let r = AXUIElementPerformAction(el, "AXPress" as CFString)
+                return r == .success || r == .cannotComplete ? .success : .failure("\(target) could not be pressed")
             }
             if AXUIElementPerformAction(el, "AXPress" as CFString) == .success { return .success }
             // Text fields etc. often have no AXPress: focus + a click at the center.
@@ -756,6 +771,67 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     }
 
     /// "AXButton" -> "button", "AXTextField" -> "textfield".
+    // MARK: Menu bar
+
+    /// At most this many items of open menus are listed.
+    static let maxMenuItems = 60
+
+    /// The app's menu bar titles, and the items of the menu (and submenu) that is open. Native
+    /// apps keep many commands only there; apps that draw their own UI (Blender) still have one.
+    static func menuElements(_ axApp: AXUIElement) -> [(element: Element, ax: AXUIElement, frame: CGRect?)] {
+        guard let bar = elementAttr(axApp, "AXMenuBar"), let items = children(bar) else { return [] }
+        var out: [(element: Element, ax: AXUIElement, frame: CGRect?)] = []
+        var listed = 0
+        for (i, item) in items.enumerated() where i > 0 { // the first is the system's Apple menu
+            _ = AXUIElementSetMessagingTimeout(item, 0.3)
+            guard let title = stringAttr(item, "AXTitle"), !title.isEmpty else { continue }
+            let f = frame(of: item)
+            out.append((Element(id: "", role: "menubaritem", label: title, frame: f.map(rounded)), item, f))
+            if boolAttr(item, "AXSelected") == true, let menu = children(item)?.first {
+                appendMenuItems(of: menu, depth: 0, listed: &listed, into: &out)
+            }
+        }
+        return out
+    }
+
+    private static func appendMenuItems(of menu: AXUIElement, depth: Int, listed: inout Int,
+                                        into out: inout [(element: Element, ax: AXUIElement, frame: CGRect?)]) {
+        for item in children(menu) ?? [] {
+            guard listed < maxMenuItems else { return }
+            guard let title = stringAttr(item, "AXTitle"), !title.isEmpty else { continue } // separator
+            let keys = shortcut(char: stringAttr(item, "AXMenuItemCmdChar"),
+                                modifiers: numberAttr(item, "AXMenuItemCmdModifiers"))
+            let f = frame(of: item)
+            var e = Element(id: "", role: "menuitem", label: title, value: keys, frame: f.map(rounded))
+            if boolAttr(item, "AXEnabled") == false { e.enabled = false }
+            out.append((e, item, f))
+            listed += 1
+            if depth < 2, boolAttr(item, "AXSelected") == true, let sub = children(item)?.first {
+                appendMenuItems(of: sub, depth: depth + 1, listed: &listed, into: &out)
+            }
+        }
+    }
+
+    /// A menu item's shortcut as a key action would write it ("cmd+shift+s"), from AX's command
+    /// character and modifier mask (1 shift, 2 option, 4 control, 8 no command).
+    static func shortcut(char: String?, modifiers: Int?) -> String? {
+        guard let char, let key = char.lowercased().first, key.isASCII, !key.isWhitespace else { return nil }
+        let m = modifiers ?? 0
+        var parts: [String] = []
+        if m & 8 == 0 { parts.append("cmd") }
+        if m & 4 != 0 { parts.append("ctrl") }
+        if m & 2 != 0 { parts.append("alt") }
+        if m & 1 != 0 || (char.first?.isUppercase == true && char.first?.isLetter == true) { parts.append("shift") }
+        parts.append(String(key))
+        return parts.joined(separator: "+")
+    }
+
+    static func numberAttr(_ el: AXUIElement, _ name: String) -> Int? {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success else { return nil }
+        return (v as? NSNumber)?.intValue
+    }
+
     static func compactRole(_ role: String) -> String {
         (role.hasPrefix("AX") ? String(role.dropFirst(2)) : role).lowercased()
     }

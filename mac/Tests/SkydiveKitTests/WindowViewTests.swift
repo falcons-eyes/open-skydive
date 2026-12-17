@@ -124,3 +124,23 @@ final class ViewGridTests: XCTestCase {
         XCTAssertEqual(gridded.height, 200)
     }
 }
+
+final class MenuBarTests: XCTestCase {
+    func testMenuShortcutsAreWrittenAsKeyActions() {
+        XCTAssertEqual(AXDesktop.shortcut(char: "S", modifiers: 0), "cmd+shift+s")
+        XCTAssertEqual(AXDesktop.shortcut(char: "n", modifiers: 0), "cmd+n")
+        XCTAssertEqual(AXDesktop.shortcut(char: "N", modifiers: 1), "cmd+shift+n")
+        XCTAssertEqual(AXDesktop.shortcut(char: "F", modifiers: 4 | 8), "ctrl+shift+f")
+        XCTAssertEqual(AXDesktop.shortcut(char: "w", modifiers: 2), "cmd+alt+w")
+        XCTAssertEqual(AXDesktop.shortcut(char: ",", modifiers: nil), "cmd+,")
+        XCTAssertNil(AXDesktop.shortcut(char: nil, modifiers: 0))
+        XCTAssertNil(AXDesktop.shortcut(char: "", modifiers: 0))
+        XCTAssertNil(AXDesktop.shortcut(char: "\u{F702}", modifiers: 0), "arrow-key glyphs are not keys we can name")
+    }
+
+    func testModelNumbersOutOfRangeAreRejected() {
+        for json in [#"{"action":"click_at","x":1e300,"y":2}"#, #"{"action":"drag","x":1,"y":2,"x2":-5e9,"y2":4}"#] {
+            XCTAssertThrowsError(try JSONDecoder().decode(Action.self, from: Data(json.utf8)), json)
+        }
+    }
+}

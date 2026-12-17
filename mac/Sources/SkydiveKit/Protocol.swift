@@ -135,11 +135,19 @@ public struct Action: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: Key.self)
         let name = try c.decode(String.self, forKey: Key("action"))
         func str(_ k: String) throws -> String { try c.decode(String.self, forKey: Key(k)) }
+        // Numbers come from the model: a huge or non-finite one must fail to decode, never trap
+        // in a later Int(...) conversion.
+        func num(_ k: String) throws -> Double {
+            let d = try c.decode(Double.self, forKey: Key(k))
+            guard d.isFinite, abs(d) <= 1_000_000 else {
+                throw DecodingError.dataCorruptedError(forKey: Key(k), in: c, debugDescription: "out of range")
+            }
+            return d
+        }
         func int(_ k: String) throws -> Int {
             if let i = try? c.decode(Int.self, forKey: Key(k)) { return i }
-            return Int(try c.decode(Double.self, forKey: Key(k)))
+            return Int(try num(k).rounded())
         }
-        func num(_ k: String) throws -> Double { try c.decode(Double.self, forKey: Key(k)) }
         switch name {
         case "click": kind = .click(target: try str("target"))
         case "type": kind = .typeText(text: try str("text"))

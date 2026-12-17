@@ -128,15 +128,16 @@ public enum WindowView {
         return ctx.makeImage()
     }
 
-    static func capture(frame: CGRect) async -> (jpegB64: String, frame: CGRect)? {
+    static func capture(frame: CGRect, pid: pid_t) async -> (jpegB64: String, frame: CGRect)? {
         #if canImport(ScreenCaptureKit)
         guard #available(macOS 14.0, *), let part = displayPart(of: frame) else { return nil }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let display = content.displays.first(where: { $0.displayID == part.id }) else { return nil }
-            let me = ProcessInfo.processInfo.processIdentifier
-            let own = content.applications.filter { $0.processID == me }
-            let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
+            // Only the target app's windows (its menus and popups included): another app's
+            // window over that region must not be sent to the model.
+            guard let target = content.applications.first(where: { $0.processID == pid }) else { return nil }
+            let filter = SCContentFilter(display: display, including: [target], exceptingWindows: [])
             let cfg = SCStreamConfiguration()
             cfg.sourceRect = part.visible.offsetBy(dx: -part.bounds.minX, dy: -part.bounds.minY)
             let ppp = Double(CGDisplayPixelsWide(part.id)) / max(1, Double(part.bounds.width))
