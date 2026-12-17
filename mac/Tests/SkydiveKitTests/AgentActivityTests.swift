@@ -1,0 +1,197 @@
+import XCTest
+@testable import SkydiveKit
+
+final class AgentActivityTests: XCTestCase {
+    private let none: (String) -> String? = { _ in nil }
+    private let t0 = Date(timeIntervalSince1970: 1_000)
+
+    private func executed(_ a: inout AgentActivity, id: String = "a1", step: UInt32 = 1, _ action: Action,
+                          _ outcome: ActionOutcome, label: (String) -> String? = { _ in nil }) {
+        a.apply(.actionExecuted(id: id, step: step, action: action, outcome: outcome, atMs: 0, tookMs: 300),
+                at: t0, label: label)
+    }
+
+    func testCommandThenStepsThenDone() {
+        var a = AgentActivity()
+        XCTAssertEqual(a.phase, .idle)
+        a.commandSent("크롬에서 뉴스 눌러줘", at: t0)
+        XCTAssertEqual(a.phase, .acting)
+        XCTAssertEqual(a.line, "생각하는 중")
+        XCTAssertEqual(a.command, "크롬에서 뉴스 눌러줘")
+
+        a.apply(.observed(seq: 1, app: "Chrome", elements: 5, regions: nil, settledMs: nil, atMs: 0, tookMs: 10),
+                at: t0, label: none)
+        XCTAssertEqual(a.line, "화면 보는 중")
+
+        executed(&a, .click("e3"), .success, label: { $0 == "e3" ? "뉴스" : nil })
+        XCTAssertEqual(a.steps, [ActivityStep(id: "a1", title: "‘뉴스’ 누름", status: .done, tookMs: 300)])
+        XCTAssertEqual(a.stepNumber, 1)
+        XCTAssertEqual(a.line, "‘뉴스’ 누름")
+
+        a.apply(.metrics(Metrics(step: 1, ttftMs: 200, firstActionMs: 380, totalMs: 900, actions: 1)),
+                at: t0, label: none)
+        XCTAssertEqual(a.firstActionMs, 380)
+
+        a.apply(.finished(summary: "뉴스 페이지를 열었어요", steps: 2, ok: true),
+                at: t0.addingTimeInterval(1.2), label: none)
+        XCTAssertEqual(a.phase, .done(ok: true))
+        XCTAssertEqual(a.summary, "뉴스 페이지를 열었어요")
+        XCTAssertEqual(a.elapsedMs, 1200)
+    }
+
+    func testNewCommandClearsPreviousRun() {
+        var a = AgentActivity()
+        a.commandSent("하나", at: t0)
+        executed(&a, .click("e1"), .success)
+        a.apply(.finished(summary: "끝", steps: 1, ok: true), at: t0.addingTimeInterval(1), label: none)
+        a.commandSent("둘", at: t0.addingTimeInterval(2))
+        XCTAssertTrue(a.steps.isEmpty)
+        XCTAssertNil(a.summary)
+        XCTAssertNil(a.elapsedMs)
+        XCTAssertEqual(a.phase, .acting)
+    }
+
+    func testTitles() {
+        let label: (String) -> String? = { $0 == "e3" ? "뉴스" : nil }
+        XCTAssertEqual(AgentActivity.title(for: .click("e3"), label: label), "‘뉴스’ 누름")
+        XCTAssertEqual(AgentActivity.title(for: .click("e4"), label: label), "요소 누름")
+        XCTAssertEqual(AgentActivity.title(for: .typeText("hello"), label: label), "글자 입력 (5자)")
+        XCTAssertEqual(AgentActivity.title(for: .key("cmd+l"), label: label), "키 cmd+l")
+        XCTAssertEqual(AgentActivity.title(for: .openApp("Safari"), label: label), "‹Safari› 여는 중")
+        XCTAssertEqual(AgentActivity.title(for: .wait(500), label: label), "기다리는 중")
+        XCTAssertEqual(AgentActivity.title(for: .scroll(nil, dy: 3), label: label), "스크롤")
+    }
+
+    func testTypeStepHidesText() {
+        var a = AgentActivity()
+        a.commandSent("로그인", at: t0)
+        executed(&a, .typeText("secret pw"), .failure("no focus"))
+        XCTAssertEqual(a.steps.first?.status, .failed)
+        XCTAssertFalse(a.steps.first?.title.contains("secret") ?? true)
+        XCTAssertFalse(a.line.contains("secret"))
+        XCTAssertEqual(a.steps.first?.title, "글자 입력 (9자)")
+    }
+
+    func testLongLabelIsTruncated() {
+        let long = String(repeating: "가", count: 100)
+        let title = AgentActivity.title(for: .click("e1"), label: { _ in long })
+        let expected = String(repeating: "가", count: 39) + "…"
+        XCTAssertEqual(title, "‘\(expected)’ 누름")
+        XCTAssertEqual(expected.count, 40)
+    }
+
+    func testStatePausedThenExpire() {
+        var a = AgentActivity()
+        a.commandSent("x", at: t0)
+        a.apply(.state("paused"), at: t0, label: none)
+        XCTAssertEqual(a.phase, .paused)
+        XCTAssertEqual(a.line, "멈췄어요 · 이어서 말하면 계속해요")
+        a.expire()
+        XCTAssertEqual(a.phase, .idle)
+    }
+
+    func testStateActingFromIdleKeepsLine() {
+        var a = AgentActivity()
+        a.apply(.state("acting"), at: t0, label: none)
+        XCTAssertEqual(a.phase, .acting)
+        XCTAssertEqual(a.line, "")
+    }
+
+    func testStateIdleWhileActingGoesIdle() {
+        var a = AgentActivity()
+        a.commandSent("x", at: t0)
+        a.apply(.state("idle"), at: t0, label: none)
+        XCTAssertEqual(a.phase, .idle)
+    }
+
+    func testStateIdleAfterFinishedKeepsDone() {
+        var a = AgentActivity()
+        a.commandSent("x", at: t0)
+        a.apply(.finished(summary: "끝", steps: 1, ok: true), at: t0, label: none)
+        a.apply(.state("idle"), at: t0, label: none)
+        XCTAssertEqual(a.phase, .done(ok: true))
+    }
+
+    func testConfirmWithdrawnLeavesConfirm() {
+        var a = AgentActivity()
+        a.commandSent("x", at: t0)
+        a.confirmRequested(id: "c1", action: .click("e9"), reason: "보내기", label: { _ in "보내기" })
+        XCTAssertEqual(a.phase, .confirm)
+        XCTAssertEqual(a.confirm?.question, "‘보내기’ 버튼을 누를까요?")
+        XCTAssertEqual(a.confirm?.reason, "보내기")
+        a.apply(.confirmWithdrawn(id: "c1"), at: t0, label: none)
+        XCTAssertEqual(a.phase, .acting)
+        XCTAssertNil(a.confirm)
+    }
+
+    func testConfirmQuestionWithoutLabel() {
+        var a = AgentActivity()
+        a.confirmRequested(id: "c2", action: .key("cmd+q"), reason: "종료", label: none)
+        XCTAssertEqual(a.confirm?.question, "키 cmd+q 할까요?")
+    }
+
+    func testConfirmEndedReturnsToActing() {
+        var a = AgentActivity()
+        a.confirmRequested(id: "c3", action: .click("e1"), reason: "r", label: none)
+        a.confirmEnded()
+        XCTAssertEqual(a.phase, .acting)
+        XCTAssertNil(a.confirm)
+    }
+
+    func testCoveredByBarFlag() {
+        var a = AgentActivity()
+        a.commandSent("x", at: t0)
+        executed(&a, .click("e3"), .failure("e3 not found"))
+        XCTAssertFalse(a.coveredByBar)
+        executed(&a, id: "a2", step: 2, .click("e3"), .failure("e3 " + AgentActivity.coveredByBarReason))
+        XCTAssertTrue(a.coveredByBar)
+        a.apply(.finished(summary: "못 했어요", steps: 2, ok: false), at: t0, label: none)
+        XCTAssertTrue(a.coveredByBar)
+        a.expire()
+        XCTAssertFalse(a.coveredByBar)
+    }
+
+    func testAgentExitedShowsError() {
+        var a = AgentActivity()
+        a.commandSent("x", at: t0)
+        a.apply(.agentExited, at: t0, label: none)
+        XCTAssertEqual(a.phase, .error)
+        XCTAssertEqual(a.line, "에이전트가 종료됐어요")
+        a.expire()
+        XCTAssertEqual(a.phase, .idle)
+        a.commandSent("y", at: t0)
+        XCTAssertEqual(a.phase, .acting)
+    }
+
+    func testErrorEventFails() {
+        var a = AgentActivity()
+        a.apply(.error(message: "boom"), at: t0, label: none)
+        XCTAssertEqual(a.phase, .error)
+        XCTAssertEqual(a.line, "boom")
+    }
+
+    func testFailWithFixLink() {
+        var a = AgentActivity()
+        a.fail("손쉬운 사용 권한이 필요해요", fix: .accessibility)
+        XCTAssertEqual(a.phase, .error)
+        XCTAssertEqual(a.fix, .accessibility)
+        a.expire()
+        XCTAssertNil(a.fix)
+    }
+
+    func testListeningRoundTrip() {
+        var a = AgentActivity()
+        a.startListening()
+        XCTAssertEqual(a.phase, .listening)
+        a.heard("뉴스")
+        XCTAssertEqual(a.transcript, "뉴스")
+        a.stopListening()
+        XCTAssertEqual(a.phase, .idle)
+
+        a.commandSent("x", at: t0)
+        a.startListening()
+        XCTAssertEqual(a.phase, .listening)
+        a.stopListening()
+        XCTAssertEqual(a.phase, .acting)
+    }
+}
