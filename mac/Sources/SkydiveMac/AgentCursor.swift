@@ -9,7 +9,17 @@ import QuartzCore
 public final class AgentCursor {
     /// Window side in points; the pointer's tip sits at the center.
     private static let side: CGFloat = 72
-    private static let glide: TimeInterval = 0.18
+    /// Glide time: short hops stay snappy, long trips across the screen take visibly longer
+    /// (a pointer that teleports reads as a glitch, one that crawls holds up the agent's work).
+    static func glideDuration(distance: CGFloat) -> TimeInterval {
+        min(0.35, max(0.12, 0.12 + Double(distance) / 3000))
+    }
+
+    /// Ease-out cubic: fast start, gentle arrival, like a hand landing on a target.
+    static func easeOut(_ f: Double) -> Double {
+        let t = min(1, max(0, f))
+        return 1 - pow(1 - t, 3)
+    }
     private static let idleHide: TimeInterval = 2.5
 
     private var panel: NSPanel?
@@ -31,32 +41,34 @@ public final class AgentCursor {
         let panel = self.panel ?? makePanel()
         let origin = Self.windowOrigin(forTip: p)
         let wasVisible = visible
+        var travel: TimeInterval = 0
         if wasVisible {
             panel.alphaValue = 1
-            glide(panel, to: origin)
+            travel = Self.glideDuration(distance: hypot(origin.x - panel.frame.origin.x, origin.y - panel.frame.origin.y))
+            glide(panel, to: origin, duration: travel)
         } else {
             panel.setFrameOrigin(origin)
             panel.alphaValue = 1
             panel.orderFrontRegardless()
             visible = true
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (wasVisible ? Self.glide : 0)) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + travel) { [weak self] in
             self?.pulse(strong: strong)
         }
         scheduleHide()
     }
 
-    /// Moves the panel to `target` over `glide` seconds (ease in-out), frame by frame: window
+    /// Moves the panel to `target` over `duration` seconds (ease-out), frame by frame: window
     /// frame animations through `animator()` need a full AppKit event loop, this does not.
-    private func glide(_ panel: NSPanel, to target: CGPoint) {
+    private func glide(_ panel: NSPanel, to target: CGPoint, duration: TimeInterval) {
         glideTimer?.invalidate()
         let start = panel.frame.origin
         let began = CACurrentMediaTime()
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak panel] t in
             MainActor.assumeIsolated {
                 guard let panel else { t.invalidate(); return }
-                let f = min(1, (CACurrentMediaTime() - began) / Self.glide)
-                let e = f < 0.5 ? 2 * f * f : 1 - pow(-2 * f + 2, 2) / 2
+                let f = min(1, (CACurrentMediaTime() - began) / duration)
+                let e = Self.easeOut(f)
                 panel.setFrameOrigin(CGPoint(x: start.x + (target.x - start.x) * e, y: start.y + (target.y - start.y) * e))
                 if f >= 1 { t.invalidate(); self?.glideTimer = nil }
             }

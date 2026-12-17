@@ -144,3 +144,23 @@ final class MenuBarTests: XCTestCase {
         }
     }
 }
+
+@MainActor
+final class AgentCursorMotionTests: XCTestCase {
+    func testGlideTimeGrowsWithDistanceWithinBounds() {
+        XCTAssertEqual(AgentCursor.glideDuration(distance: 0), 0.12, accuracy: 1e-9)
+        XCTAssertEqual(AgentCursor.glideDuration(distance: 300), 0.22, accuracy: 1e-9)
+        XCTAssertEqual(AgentCursor.glideDuration(distance: 5000), 0.35, accuracy: 1e-9, "capped across screens")
+        XCTAssertLessThan(AgentCursor.glideDuration(distance: 100), AgentCursor.glideDuration(distance: 400))
+    }
+
+    func testEaseOutStartsFastAndLandsGently() {
+        XCTAssertEqual(AgentCursor.easeOut(0), 0)
+        XCTAssertEqual(AgentCursor.easeOut(1), 1)
+        XCTAssertEqual(AgentCursor.easeOut(2), 1, "clamped")
+        XCTAssertGreaterThan(AgentCursor.easeOut(0.25), 0.5, "most of the way early")
+        let lastStep = AgentCursor.easeOut(1) - AgentCursor.easeOut(0.9)
+        let firstStep = AgentCursor.easeOut(0.1) - AgentCursor.easeOut(0)
+        XCTAssertLessThan(lastStep, firstStep / 10, "slow arrival")
+    }
+}
