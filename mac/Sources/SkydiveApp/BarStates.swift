@@ -112,13 +112,8 @@ struct ConfirmFace: View {
                     }
                     // What will actually run, from the host (role and id, or the exact text to
                     // type): the question above may quote the app's own label.
-                    if let detail = activity.confirm?.detail, !detail.isEmpty {
-                        Text(AgentActivity.displaySafe(detail, max: BarFormat.confirmDetailLength))
-                            .font(.barSecondary.monospaced()).foregroundStyle(.secondary).lineLimit(1)
-                            // Shrink before cutting; if it must cut, keep both the start and the
-                            // "(총 N자)" end in view.
-                            .minimumScaleFactor(0.6).truncationMode(.middle)
-                            .help(AgentActivity.displaySafe(detail, max: .max))
+                    if let confirm = activity.confirm, !confirm.detail.isEmpty {
+                        ConfirmDetailLine(display: confirm.detailDisplay(max: BarFormat.confirmDetailLength))
                     }
                 }
                 Spacer(minLength: 8)
@@ -131,6 +126,32 @@ struct ConfirmFace: View {
                 .buttonStyle(BarButtonStyle(kind: .secondary))
                 .focusable(false)
         }
+    }
+}
+
+/// The confirm prompt's canonical detail: the escaped text, forced left-to-right (the string is
+/// isolated with LRI…PDI and laid out LTR, so right-to-left characters can't reorder what will
+/// run), then its notes ("(N자)", "(총 N자)", "(RTL 포함)"), which never truncate. If SwiftUI still
+/// has to shorten the text, the always-shown length tells the user something is hidden.
+struct ConfirmDetailLine: View {
+    let display: ConfirmDetailDisplay
+
+    /// Isolates `text` as left-to-right at render time only (not counted, not escaped).
+    private static func isolated(_ text: String) -> String { "\u{2066}\(text)\u{2069}" }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(Self.isolated(display.body))
+                .lineLimit(1).minimumScaleFactor(0.6).truncationMode(.middle)
+            if let note = display.note {
+                Text(note).fixedSize().layoutPriority(1)
+            }
+        }
+        .font(.barSecondary.monospaced())
+        .foregroundStyle(.secondary)
+        .environment(\.layoutDirection, .leftToRight)
+        .clipped()
+        .help(Self.isolated(display.full))
     }
 }
 
@@ -421,8 +442,10 @@ struct BarIconButtonStyle: ButtonStyle {
 }
 
 enum BarFormat {
-    /// The confirm prompt's detail line is cut here; its tooltip shows all of it.
-    static let confirmDetailLength = 60
+    /// The confirm prompt's detail line is cut here; its tooltip shows all of it. About what fits
+    /// beside the buttons and notes: 32 Latin characters at the monospaced 11 pt font, or 32 wide
+    /// (Korean) ones once shrunk to ~0.7, so `safeDisplay` cuts before SwiftUI has to.
+    static let confirmDetailLength = 32
 
     /// Milliseconds as seconds with `decimals` places ("1.2").
     static func seconds(_ ms: UInt64, decimals: Int) -> String {

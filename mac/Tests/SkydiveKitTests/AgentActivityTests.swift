@@ -201,6 +201,88 @@ final class AgentActivityTests: XCTestCase {
         XCTAssertEqual(AgentActivity.displaySafe("abcd\u{202E}", max: 6), "abcd… (총 5자)")
     }
 
+    func testContainsRightToLeft() {
+        XCTAssertTrue(AgentActivity.containsRightToLeft("שלום"))          // Hebrew
+        XCTAssertTrue(AgentActivity.containsRightToLeft("مرحبا"))          // Arabic
+        XCTAssertTrue(AgentActivity.containsRightToLeft("abc 123 שלום"))   // mixed
+        XCTAssertTrue(AgentActivity.containsRightToLeft("\u{FB1D}"))       // Hebrew presentation form
+        XCTAssertTrue(AgentActivity.containsRightToLeft("\u{FEFC}"))       // Arabic presentation form
+        XCTAssertTrue(AgentActivity.containsRightToLeft("\u{10900}"))      // Phoenician
+        XCTAssertTrue(AgentActivity.containsRightToLeft("\u{1E900}"))      // Adlam
+        XCTAssertFalse(AgentActivity.containsRightToLeft("hello 안녕 123 …"))
+        XCTAssertFalse(AgentActivity.containsRightToLeft("\u{FEFF}"))      // BOM
+        XCTAssertFalse(AgentActivity.containsRightToLeft(""))
+    }
+
+    func testDisplaySafeFlagsRightToLeft() {
+        XCTAssertEqual(AgentActivity.displaySafe("rm 1 שלום 2", max: 60), "rm 1 שלום 2 (RTL 포함)")
+        let d = AgentActivity.safeDisplay("abc", max: 60)
+        XCTAssertFalse(d.hasRightToLeft)
+        XCTAssertFalse(d.isCut)
+        XCTAssertEqual(d.count, 3)
+    }
+
+    func testDisplaySafeCapsCombiningMarks() {
+        let zalgo = "x" + String(repeating: "\u{301}", count: 300)
+        XCTAssertEqual(zalgo.count, 1)
+        XCTAssertEqual(AgentActivity.displaySafe(zalgo, max: 60), "x⟨+300⟩")
+        // Up to four combining marks stay as they are; five collapse.
+        let four = "e\u{301}\u{302}\u{303}\u{304}"
+        XCTAssertEqual(AgentActivity.displaySafe(four, max: 60), four)
+        XCTAssertEqual(AgentActivity.displaySafe("e\u{301}\u{302}\u{303}\u{304}\u{305}", max: 60), "e⟨+5⟩")
+        // Ordinary Korean, precomposed or as jamo, is untouched.
+        XCTAssertEqual(AgentActivity.displaySafe("한글", max: 60), "한글")
+        XCTAssertEqual(AgentActivity.displaySafe("\u{1112}\u{1161}\u{11AB}", max: 60), "\u{1112}\u{1161}\u{11AB}")
+    }
+
+    func testDisplaySafeEscapesBlankLookingCharacters() {
+        XCTAssertEqual(AgentActivity.displaySafe("a\u{3164}b", max: 60), "a⟨U+3164⟩b")   // Hangul filler
+        XCTAssertEqual(AgentActivity.displaySafe("a\u{00A0}b\u{2800}c", max: 60), "a⟨U+00A0⟩b⟨U+2800⟩c")
+        XCTAssertEqual(AgentActivity.displaySafe("\u{2003}\u{3000}\u{FFA0}", max: 60), "⟨U+2003⟩⟨U+3000⟩⟨U+FFA0⟩")
+        XCTAssertEqual(AgentActivity.displaySafe("a b", max: 60), "a b")                   // plain space stays
+    }
+
+    func testTypedDetailCountMatchesTypedLength() {
+        var a = AgentActivity()
+        let text = String(repeating: "가", count: 100)
+        let action = Action.typeText(text)
+        a.confirmRequested(id: "c6", action: action, reason: "r",
+                           detail: AgentActivity.confirmDetail(for: action, role: nil), label: none)
+        let d = a.confirm!.detailDisplay(max: 32)
+        // The count is the typed text's, not the quoted detail's (no +2), and matches the title.
+        XCTAssertEqual(d.note, "(총 100자)")
+        XCTAssertEqual(AgentActivity.title(for: action, label: none), "글자 입력 (100자)")
+        XCTAssertEqual(d.body, "\"" + String(repeating: "가", count: 32) + "…\"")
+        XCTAssertEqual(d.full, "\"" + text + "\"")
+    }
+
+    func testTypedDetailAlwaysShowsLength() {
+        var a = AgentActivity()
+        let action = Action.typeText("안녕\u{202E}")
+        a.confirmRequested(id: "c7", action: action, reason: "r",
+                           detail: AgentActivity.confirmDetail(for: action, role: nil), label: none)
+        let d = a.confirm!.detailDisplay(max: 32)
+        XCTAssertEqual(d.body, "\"안녕⟨U+202E⟩\"")
+        XCTAssertEqual(d.note, "(3자)")
+    }
+
+    func testTypedDetailFlagsRightToLeft() {
+        var a = AgentActivity()
+        let action = Action.typeText("pay 100 to שלום")
+        a.confirmRequested(id: "c8", action: action, reason: "r",
+                           detail: AgentActivity.confirmDetail(for: action, role: nil), label: none)
+        XCTAssertEqual(a.confirm!.detailDisplay(max: 32).note, "(15자) (RTL 포함)")
+    }
+
+    func testClickDetailHasNoNoteUnlessCut() {
+        var a = AgentActivity()
+        a.confirmRequested(id: "c9", action: .click("e3"), reason: "r", detail: "e3 · button", label: none)
+        let d = a.confirm!.detailDisplay(max: 32)
+        XCTAssertEqual(d.body, "e3 · button")
+        XCTAssertNil(d.note)
+        XCTAssertNil(a.confirm?.typedText)
+    }
+
     func testConfirmEndedReturnsToActing() {
         var a = AgentActivity()
         a.confirmRequested(id: "c3", action: .click("e1"), reason: "r", detail: "e1", label: none)

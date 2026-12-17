@@ -29,11 +29,55 @@ public struct PendingConfirm: Equatable, Sendable {
     /// What VoiceOver reads for `detail`: the same, except typing reads "글자 입력 (N자)" so
     /// the text is never spoken aloud.
     public let spokenDetail: String
+    /// The exact text, when the gated action types; the prompt shows it with its length.
+    public let typedText: String?
 
-    public init(id: String, question: String, reason: String, detail: String, spokenDetail: String? = nil) {
+    public init(id: String, question: String, reason: String, detail: String, spokenDetail: String? = nil,
+                typedText: String? = nil) {
         self.id = id; self.question = question; self.reason = reason; self.detail = detail
         self.spokenDetail = spokenDetail ?? detail
+        self.typedText = typedText
     }
+
+    /// The detail line as the prompt shows it, at most `max` characters before its notes. Typing:
+    /// the escaped text in quotes, always with its length ("(N자)", or "(총 N자)" when cut, the
+    /// same count as "글자 입력 (N자)"). Otherwise `detail` escaped, with "(총 N자)" only when cut.
+    /// "(RTL 포함)" is added when the text has right-to-left characters.
+    public func detailDisplay(max: Int) -> ConfirmDetailDisplay {
+        let source = typedText ?? detail
+        let shown = AgentActivity.safeDisplay(source, max: max)
+        let all = AgentActivity.safeDisplay(source, max: .max)
+        let quoted: (String) -> String = { typedText == nil ? $0 : "\"\($0)\"" }
+        var notes: [String] = []
+        if shown.isCut {
+            notes.append("(총 \(shown.count)자)")
+        } else if typedText != nil {
+            notes.append("(\(shown.count)자)")
+        }
+        if shown.hasRightToLeft { notes.append("(RTL 포함)") }
+        return ConfirmDetailDisplay(body: quoted(shown.text),
+                                    note: notes.isEmpty ? nil : notes.joined(separator: " "),
+                                    full: quoted(all.text))
+    }
+}
+
+/// The confirm prompt's detail line, ready to render: `body` may be cut (ending in "…"), `note`
+/// carries the length and RTL markers and must never be truncated, `full` is for a tooltip.
+public struct ConfirmDetailDisplay: Equatable, Sendable {
+    public let body: String
+    public let note: String?
+    public let full: String
+}
+
+/// Text escaped for display (`AgentActivity.safeDisplay`) and what the cut left out.
+public struct SafeDisplay: Equatable, Sendable {
+    /// The escaped text, at most `max` characters before a final "…" added when cut.
+    public let text: String
+    public let isCut: Bool
+    /// The original text's character count.
+    public let count: Int
+    /// The original text has right-to-left characters (`AgentActivity.containsRightToLeft`).
+    public let hasRightToLeft: Bool
 }
 
 /// Which System Settings pane fixes a missing permission.
@@ -154,9 +198,14 @@ public struct AgentActivity: Equatable, Sendable {
         } else {
             question = "\(Self.title(for: action, label: label)) 할까요?"
         }
-        let spoken: String
-        if case .typeText = action.kind { spoken = Self.title(for: action, label: label) } else { spoken = detail }
-        confirm = PendingConfirm(id: id, question: question, reason: reason, detail: detail, spokenDetail: spoken)
+        var spoken = detail
+        var typed: String?
+        if case .typeText(let text) = action.kind {
+            spoken = Self.title(for: action, label: label)
+            typed = text
+        }
+        confirm = PendingConfirm(id: id, question: question, reason: reason, detail: detail, spokenDetail: spoken,
+                                 typedText: typed)
         line = question
         phase = .confirm
     }
@@ -211,38 +260,83 @@ public struct AgentActivity: Equatable, Sendable {
         }
     }
 
-    /// `text` made safe to show on one line: line breaks become ⏎ and tabs ⇥; every other control
-    /// or format character (categories Cc, Cf, Zl, Zp, and U+0085: bidi overrides, zero-width
-    /// characters, line/paragraph separators) becomes a visible "⟨U+XXXX⟩", so what is shown is
-    /// what will run. Longer than `max` characters: cut between characters (never inside an
-    /// escape) and ended with "… (총 N자)", N being the original text's character count.
+    /// `text` made safe to show on one line (see `safeDisplay`), with " (총 N자)" after a cut and
+    /// " (RTL 포함)" when it has right-to-left characters.
     public static func displaySafe(_ text: String, max: Int) -> String {
-        var out = ""
-        var shown = 0
-        for ch in text {
-            let unit = visible(ch)
-            if shown + unit.count > max { return out + "… (총 \(text.count)자)" }
-            out += unit
-            shown += unit.count
-        }
+        let d = safeDisplay(text, max: max)
+        var out = d.text
+        if d.isCut { out += " (총 \(d.count)자)" }
+        if d.hasRightToLeft { out += " (RTL 포함)" }
         return out
     }
 
-    /// One character of `displaySafe`: line breaks and tabs flattened, control and format
-    /// scalars escaped, anything else as is.
+    /// `text` made safe to show on one line, so what is shown is what will run: line breaks
+    /// become ⏎ and tabs ⇥; control and format characters (Cc, Cf, Zl, Zp: bidi overrides,
+    /// zero-width characters, line/paragraph separators), U+0085 and blank-looking characters
+    /// (`blankScalars`) become a visible "⟨U+XXXX⟩"; a character with more than
+    /// `maxCombiningScalars` combining scalars shows as its base and "⟨+N⟩". Longer than `max`
+    /// characters: cut between characters (never inside an escape) and ended with "…".
+    public static func safeDisplay(_ text: String, max: Int) -> SafeDisplay {
+        var out = ""
+        var shown = 0
+        var cut = false
+        for ch in text {
+            let unit = visible(ch)
+            if shown + unit.count > max { cut = true; break }
+            out += unit
+            shown += unit.count
+        }
+        return SafeDisplay(text: cut ? out + "…" : out, isCut: cut, count: text.count,
+                           hasRightToLeft: containsRightToLeft(text))
+    }
+
+    /// Whether `text` has a right-to-left character (bidi class R or AL), which can reorder its
+    /// neighbours on screen. Swift has no bidi-class API, so this goes by Unicode blocks: Hebrew,
+    /// Arabic, Syriac, Thaana, NKo, Samaritan, Mandaic, Arabic Supplement/Extended
+    /// (U+0590–U+08FF), the Hebrew and Arabic presentation forms (U+FB1D–U+FDFF,
+    /// U+FE70–U+FEFE; U+FEFF is the BOM, not RTL) and the RTL ranges U+10800–U+10FFF and
+    /// U+1E800–U+1EFFF.
+    public static func containsRightToLeft(_ text: String) -> Bool {
+        text.unicodeScalars.contains { s in
+            switch s.value {
+            case 0x0590...0x08FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFE, 0x10800...0x10FFF, 0x1E800...0x1EFFF:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    /// Combining scalars shown per character before the rest collapse into "⟨+N⟩".
+    public static let maxCombiningScalars = 4
+
+    /// Characters that look blank or invisible without being control or format characters:
+    /// Hangul fillers, Braille blank, no-break and typographic spaces.
+    static let blankScalars: Set<UInt32> = Set([0x3164, 0x115F, 0x1160, 0xFFA0, 0x2800, 0x00A0, 0x202F, 0x205F,
+                                                0x3000] + Array(0x2000...0x200A))
+
+    /// One character of `safeDisplay`.
     private static func visible(_ ch: Character) -> String {
         if ch == "\r\n" || ch == "\n" || ch == "\r" { return "⏎" }
         if ch == "\t" { return "⇥" }
-        var out = ""
-        for scalar in ch.unicodeScalars {
-            switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator:
-                out += "⟨U+\(String(format: "%04X", scalar.value))⟩"
-            default:
-                out += scalar.value == 0x85 ? "⟨U+0085⟩" : String(scalar)
-            }
+        let scalars = Array(ch.unicodeScalars)
+        if scalars.count > maxCombiningScalars + 1 {
+            return visible(scalars[0]) + "⟨+\(scalars.count - 1)⟩"
         }
-        return out
+        return scalars.map(visible).joined()
+    }
+
+    private static func visible(_ scalar: Unicode.Scalar) -> String {
+        switch scalar.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator:
+            return escaped(scalar)
+        default:
+            return scalar.value == 0x85 || blankScalars.contains(scalar.value) ? escaped(scalar) : String(scalar)
+        }
+    }
+
+    private static func escaped(_ scalar: Unicode.Scalar) -> String {
+        "⟨U+\(String(format: "%04X", scalar.value))⟩"
     }
 
     public static func title(for action: Action, label: (String) -> String?) -> String {
